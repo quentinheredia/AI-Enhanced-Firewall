@@ -41,8 +41,8 @@ sequenceDiagram
     rect rgba(220, 170, 90, 0.15)
         Note over D,P: Tier 2, non-blocking
         alt DPI has capacity
-            D-)P: Findings and PCAP path via dpi-worker
-            opt Payload confirmed malicious
+            D-)P: Findings via dpi-worker
+            opt Payload confirmed malicious (planned)
                 A->>G: Request 5-tuple block
                 G-->>A: Signed, 1 hour maximum
                 A-->>S: Signed flow verdict

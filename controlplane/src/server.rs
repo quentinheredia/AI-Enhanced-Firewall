@@ -1,6 +1,7 @@
 //! The sensor API: HTTP/1.1 over mutual TLS 1.3.
 
 use crate::db::{Db, Event};
+use crate::flows;
 use control_api::{config, crypto_provider, describe, log, sensor_id, Error, Options, Res};
 use fw_bundle::enroll::{self, Proof};
 use fw_bundle::{sha256, unhex};
@@ -41,6 +42,7 @@ const MAX_EVENTS: usize = 100;
 const MAX_DETAIL: usize = 4096;
 /// Per sensor, so that one that was taken over cannot fill the database.
 const EVENTS_PER_HOUR: usize = 600;
+const FLOWS_PER_HOUR: usize = 3_000_000;
 /// Must match the CHECK on `ngfw.sensor_events`.
 const EVENT_KINDS: [&str; 7] = [
     "bundle_rejected",
@@ -57,9 +59,11 @@ struct App {
     /// The one live connection of each certificate. A new one replaces it, because the old
     /// one is usually dead: the sensor restarted or its network changed.
     live: Mutex<HashMap<[u8; 32], AbortHandle>>,
-    /// Start of the current hour, and the events each sensor sent in it.
-    quota: Mutex<(Instant, HashMap<Uuid, usize>)>,
+    /// Start of the current hour, and how many events or flows each sensor sent in it.
+    quota: Mutex<Quota>,
+    flow_quota: Mutex<Quota>,
 }
+type Quota = (Instant, HashMap<Uuid, usize>);
 
 /// Who is on a connection, according to its certificate.
 #[derive(Clone, Copy)]
@@ -79,11 +83,14 @@ pub async fn serve(o: &Options) -> Res<()> {
         db: Db::new(config()?),
         live: Mutex::default(),
         quota: Mutex::new((Instant::now(), HashMap::new())),
+        flow_quota: Mutex::new((Instant::now(), HashMap::new())),
     });
     let listener = TcpListener::bind(o.get_or("listen", "0.0.0.0:8443")).await?;
     log("info", "listening", &listener.local_addr()?.to_string());
     let watcher = app.clone();
     tokio::spawn(async move { watcher.db.watch_bundles().await });
+    let keeper = app.clone();
+    tokio::spawn(async move { keeper.db.maintain().await });
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
@@ -245,6 +252,7 @@ async fn answer(app: &App, peer: Option<Peer>, request: Request<Incoming>) -> Re
         )),
         (&Method::GET, "/v1/bundles", Some(p)) => bundles(app, p, request.uri().query().unwrap_or("")).await,
         (&Method::POST, "/v1/events", Some(p)) => events(app, p, request.into_body()).await,
+        (&Method::POST, "/v1/telemetry", Some(p)) => telemetry(app, p, request.into_body()).await,
         (&Method::POST, "/v1/renew", Some(p)) => certificate(app, Some(p), request.into_body()).await,
         _ => Err(Refusal(StatusCode::NOT_FOUND, "no such endpoint".into())),
     };
@@ -431,7 +439,7 @@ async fn events(app: &App, peer: Peer, body: Incoming) -> Result<Option<Bytes>, 
     if app.db.group(peer.sensor, &peer.cert).await?.is_none() {
         return Err(unknown_sensor(peer));
     }
-    if !within_quota(&mut lock(&app.quota), peer.sensor, events.len()) {
+    if !within_quota(&mut lock(&app.quota), peer.sensor, events.len(), EVENTS_PER_HOUR) {
         log("warn", "too_many_events", &peer.sensor.to_string());
         return Err(Refusal(
             StatusCode::TOO_MANY_REQUESTS,
@@ -442,14 +450,37 @@ async fn events(app: &App, peer: Peer, body: Incoming) -> Result<Option<Bytes>, 
     Ok(None)
 }
 
-fn within_quota((start, used): &mut (Instant, HashMap<Uuid, usize>), sensor: Uuid, n: usize) -> bool {
+async fn telemetry(app: &App, peer: Peer, body: Incoming) -> Result<Option<Bytes>, Refusal> {
+    let body = read_body(body).await?;
+    let flows = flows::parse(&body).map_err(|e| bad(&e))?;
+    if app.db.group(peer.sensor, &peer.cert).await?.is_none() {
+        return Err(unknown_sensor(peer));
+    }
+    if !within_quota(
+        &mut lock(&app.flow_quota),
+        peer.sensor,
+        flows.len(),
+        FLOWS_PER_HOUR,
+    ) {
+        log("warn", "too_many_flows", &peer.sensor.to_string());
+        return Err(Refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many flows this hour".into(),
+        ));
+    }
+    let flows = serde_json::to_value(&flows).map_err(|e| bad(&e.to_string()))?;
+    app.db.add_flows(peer.sensor, &flows).await?;
+    Ok(None)
+}
+
+fn within_quota((start, used): &mut Quota, sensor: Uuid, n: usize, limit: usize) -> bool {
     if start.elapsed() >= Duration::from_secs(3600) {
         *start = Instant::now();
         used.clear();
     }
     let used = used.entry(sensor).or_default();
     *used += n;
-    *used <= EVENTS_PER_HOUR
+    *used <= limit
 }
 
 #[cfg(test)]
@@ -508,8 +539,8 @@ mod tests {
     #[test]
     fn quota_is_per_sensor() {
         let mut q = (Instant::now(), HashMap::new());
-        assert!(within_quota(&mut q, Uuid::from_u128(1), EVENTS_PER_HOUR));
-        assert!(!within_quota(&mut q, Uuid::from_u128(1), 1));
-        assert!(within_quota(&mut q, Uuid::from_u128(2), 1));
+        assert!(within_quota(&mut q, Uuid::from_u128(1), 9, 9));
+        assert!(!within_quota(&mut q, Uuid::from_u128(1), 1, 9));
+        assert!(within_quota(&mut q, Uuid::from_u128(2), 1, 9));
     }
 }

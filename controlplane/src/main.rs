@@ -7,6 +7,7 @@
 
 mod admin;
 mod db;
+mod flows;
 mod server;
 
 use control_api::{describe, Options, Res};

@@ -197,6 +197,32 @@ impl Db {
         Ok((hash, bundle))
     }
 
+    pub async fn add_flows(&self, sensor: Uuid, flows: &Value) -> Res<()> {
+        let client = self.client().await?;
+        client
+            .execute("SELECT ingest_flows($1, $2)", &[&sensor, flows])
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps the tables for flows in shape. Runs for ever.
+    pub async fn maintain(&self) {
+        loop {
+            let done = async {
+                let client = self.client().await?;
+                Res::Ok(client.execute("SELECT maintain_telemetry()", &[]).await?)
+            };
+            let pause = match done.await {
+                Ok(_) => 3600,
+                Err(e) => {
+                    log("warn", "maintenance_failed", &describe(&*e));
+                    60
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
+    }
+
     /// Stores reports. Those already stored are skipped, so a sensor may send them twice.
     pub async fn add_events(&self, sensor: Uuid, events: Vec<Event>) -> Res<()> {
         let ids: Vec<_> = events.iter().map(|e| e.id).collect();

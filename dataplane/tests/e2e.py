@@ -396,6 +396,17 @@ def delivery(p):
        "the server knows the sensor by its certificate, over TLS 1.3")
     offer(["model", "4444", "8443"])
     ok(wait_for(lambda: stats()["model_sequence"] == sequence) and not talk(4444, rounds=20), "a model arrives and is enforced")
+    talk(8443, rounds=5), talk(80, rounds=5)
+    flows = lambda port: [f for r in seen() for f in r.get("flows", []) if f["dst_port"] == port and f["model"]]
+    ok(wait_for(lambda: flows(4444) and flows(8443) and flows(80), 20), "flows are reported")
+    f = flows(4444)[0]
+    ok((f["verdict"], f["ended"], f["src_ip"], f["dst_ip"], f["direction"]) == ("malicious", True, "10.1.0.2", "10.2.0.2", "outbound"), "a blocked one, with addresses and direction")
+    ok(flows(8443)[0]["verdict"] == "suspicious" and flows(8443)[0]["model"] == stats()["model_sha256"], "a suspicious one, with the model that judged it")
+    harmless = {}
+    for f in flows(80):
+        harmless.setdefault(f["uid"], []).append(f)
+    f = next((r for r in harmless.values() if r[-1]["ended"]), [{}])
+    ok(len(f) == 1 and f[0]["verdict"] == "benign" and f[0]["bytes_out"] > 500 and f[0]["age_s"] < 20, "a harmless one once, when it ended, with its final counts")
 
     # A compromised control plane.
     good = stats()

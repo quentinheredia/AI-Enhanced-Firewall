@@ -565,6 +565,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "aya",
+ "crossbeam-queue",
  "fw-bundle",
  "fw-model",
  "hkdf",

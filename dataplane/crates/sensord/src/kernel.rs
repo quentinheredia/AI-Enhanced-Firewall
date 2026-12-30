@@ -8,7 +8,7 @@ pub const NO_RULE: u32 = u32::MAX;
 pub const SOURCE_TIER1: u32 = 1;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FlowKey {
     pub lan: [u8; 16],
     pub remote: [u8; 16],

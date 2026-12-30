@@ -1,6 +1,6 @@
 # Run the stack on one host
 
-Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api`, `signer` and `alert-engine`. The services in the profile `planned`, and `modeld`, are designed but not written.
+Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api`, `signer`, `alert-engine` and `dpi-worker`. The services in the profile `planned`, and `modeld`, are designed but not written.
 
 You need a dedicated Linux router with kernel 6.6 or later, Docker with Compose, `ethtool`, and OpenSSL 3. `sensord` runs on CPUs 2 and 3 and Suricata on 4 to 7; on a smaller machine set `SENSOR_CPUS` and `DPI_CPUS`.
 
@@ -30,7 +30,7 @@ SIGNING_KEY_ID=rel-2026-a
 END
 umask 077
 mkdir -p root-ca secrets models keys/api-tls keys/issuing-ca keys/sensor-tls keys/bundle-pub/release keys/bundle-pub/publisher
-for name in pg_superuser api_db gateway_db signer_db alert_db; do openssl rand -hex 32 > secrets/${name}_password; done
+for name in pg_superuser api_db gateway_db signer_db alert_db dpi_db; do openssl rand -hex 32 > secrets/${name}_password; done
 chgrp 999 secrets/*_password && chmod 640 secrets/*_password   # group of postgres in its container
 
 P256="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
@@ -84,8 +84,9 @@ docker compose run --rm alert-engine test --rules /etc/ngfw/rules.yaml --destina
 | Change rules, release models | [Control plane](../controlplane/README.md#change-the-policy). SQL: `docker compose exec postgres psql -U postgres ngfw`. Model files go to `models/`, their authors' public keys to `keys/bundle-pub/publisher/` |
 | See what the sensor does | `docker compose exec sensord ngfwctl stats --json` |
 | See and take alerts | `docker compose run --rm admin alerts`, then `docker compose run --rm admin ack --by YOU ID` |
-| Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included**, so without them it reports only protocol errors. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
-| Suricata alerts | `/var/log/suricata/eve.json` in the volume `eve`. Nothing reads or rotates it yet, so watch its size |
+| Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included, and without them no threat is found in payloads.** Which of them [cause an alert](../controlplane/README.md#deep-packet-inspection) depends on their severity. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
+| Suspicious flows | `ngfw.suspicious_events`; what Suricata found is in `dpi_findings`. Its own files are in the volume `eve` for a day |
+| Another sensor name than `gateway` | Set `SENSOR_NAME` in `.env`, so that `dpi-worker` finds it |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
 
 ## Test

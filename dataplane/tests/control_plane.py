@@ -58,8 +58,8 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(204)
 
     def do_POST(self):
-        events = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.answer(200, b"{}", events=events)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.answer(200, b"{}", **{"flows" if self.path == "/v1/telemetry" else "events": data})
 
     def log_message(self, *_):
         pass

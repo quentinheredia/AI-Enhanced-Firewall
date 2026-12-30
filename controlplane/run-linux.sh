@@ -12,6 +12,9 @@ docker run --rm "${mounts[@]}" $image bash -ec '
 # Independent of each other, so they run at the same time.
 docker run --rm "${mounts[@]}" $image timeout 150 python3 /src/controlplane/tests/alerts.py /target/controlplane/debug &
 alerts=$!
+docker run --rm "${mounts[@]}" $image timeout 170 python3 /src/controlplane/tests/dpi.py /target/controlplane/debug &
+dpi=$!
 docker run --rm "${mounts[@]}" --privileged $image \
-  timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug || { wait $alerts; exit 1; }
+  timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug || { wait; exit 1; }
+wait $dpi || { wait; exit 1; }
 wait $alerts

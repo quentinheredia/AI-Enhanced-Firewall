@@ -14,7 +14,7 @@ rules:
     name: Payload-confirmed threat was not blocked from the start
     source: agent.v_events
     evidence: event_id
-    when: "dpi_status = 'malicious' AND tier1_verdict <> 'malicious'"
+    when: "dpi_status = 'malicious' AND tier1_verdict IS DISTINCT FROM 'malicious'"
     severity: critical
     dedup_by: [src_ip, dst_ip]
     check: Find out which program on the source host opened this connection.

@@ -136,7 +136,7 @@ The 1 Gbps SLA applies to the Phase 2 x86_64/ARM64 host. A 256 MB MIPS router ma
 | `sensord` | host | `NET_ADMIN`, `NET_RAW`, `BPF`, `PERFMON` | Tier 1, enforcement, telemetry | Pinned eBPF keeps enforcing (section 8) |
 | `modeld` (only for ONNX) | **none** (Unix socket + shared memory) | none | Runs ONNX models outside `sensord` | Breaker opens; baseline policy applies |
 | `suricata` | host, reads `dpi1` only | `NET_RAW`, `NET_ADMIN`, `SYS_NICE`; four more only while starting | Tier 2 DPI, writes EVE JSON | Suspicious flows marked `shed` |
-| `dpi-worker` | host; reaches PostgreSQL over a shared Unix socket | `NET_RAW` | EVE → findings, PCAP snippets, DPI verdicts | Queue grows to its bound, then sheds |
+| `dpi-worker` | **none** (PostgreSQL over a Unix socket) | `DAC_OVERRIDE`, to manage Suricata's files | EVE → findings, DPI health | Suricata's files wait until it is back |
 | `control-api` | backplane + `mgmt`, publishes 8443 | none | Sensor API, webhooks, dashboard API, correlation | Sensors run on last-known-good |
 | `signer` | **none** (PostgreSQL over a Unix socket) | none, sole holder of the signing key | Signs ACLs and approved models | No new bundles; nothing else changes |
 | `postgres` | backplane | none | State, queue, metrics | Telemetry buffered, then drop-oldest |
@@ -208,13 +208,13 @@ The sensor checks, in order: size limit → known `key_id` → signature → `se
                                                       v
                                               dpi0 ===veth=== dpi1
                                                                |
-  HOST NETWORK NAMESPACE:  sensord        suricata, dpi-worker (capture only)
+  HOST NETWORK NAMESPACE:  sensord        suricata
   ---------------------------------------------------------------------------
   DOCKER BRIDGES:  backplane (internal)  postgres, control-api, ml-worker, alert-engine
                    mgmt                  control-api, dashboard
                    llm (internal)        alert-engine, summarizer
                    egress                alert-engine, summarizer
-  NO NETWORK:      signer (Unix socket of postgres)
+  NO NETWORK:      signer, dpi-worker (Unix socket of postgres)
 ```
 
 Forwarded packets never enter a container or a Docker bridge. `sensord` in a container is only a package for a process that loads programs into the **host** kernel, so there is no veth hop, no bridge NAT and no `docker-proxy` in the path.
@@ -243,6 +243,8 @@ Start passive, compare verdicts for a week, then go inline.
 `privileged: true` is not needed. Kernel 6.6 or later is needed for restart-safe TC links.
 
 ## 7. Tier 2 and backpressure
+
+**Status:** `dpi-worker` stores [findings and the level](../controlplane/README.md#deep-packet-inspection). Not built: PCAP snippets, blocks by DPI, and what L1 to L3 do to the mirror; the level only raises an alert. The `dpi` queue is not needed, because Suricata's files are the queue.
 
 ### 7.1 How DPI sees the start of a flow
 

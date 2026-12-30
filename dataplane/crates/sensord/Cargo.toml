@@ -12,6 +12,7 @@ workspace = true
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 hkdf = "0.12"
 sha2 = "0.10"
+crossbeam-queue = "0.3"
 fw-bundle = { path = "../fw-bundle" }
 fw-model = { path = "../fw-model" }
 serde_json = "1"

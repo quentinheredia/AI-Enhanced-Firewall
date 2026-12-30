@@ -69,7 +69,7 @@ def database():
     sh(f"mkdir -p {WORK}/pg {WORK}/sock && chown postgres {WORK}/pg {WORK}/sock")
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
-    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine"))
+    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry"))
     tests = " ".join(f"-f {REPO}/db/test_{f}.sql" for f in ("schema", "alerting", "model_harness"))
     psql = f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres"
     sh(f"{psql} -d postgres -c 'CREATE DATABASE ngfw' -c 'CREATE DATABASE scratch'")
@@ -275,6 +275,21 @@ def reports():
     p = Peer("probe")
     statuses = [p.report(*[event() for _ in range(100)])[0] for _ in range(7)]
     ok(statuses[:5] == [204] * 5 and statuses[-1] == 429 and count() <= 602, "one sensor cannot flood the database")
+
+
+def flows():
+    p = Peer("probe")
+    flow = {"uid": str(uuid.uuid4()), "direction": "outbound", "protocol": 6, "src_ip": "10.1.0.2", "src_port": 5555, "dst_ip": "10.2.0.2", "dst_port": 8080,
+            "verdict": "suspicious", "score": 32768, "latency_us": 90, "model": "ab" * 32, "ended": False, "bytes_out": 10, "bytes_in": 20,
+            "packets_out": 1, "packets_in": 2, "age_s": 30.5, "idle_s": 0}
+    send = lambda peer, *flows: peer.ask("POST", "/v1/telemetry", json.dumps(flows))[0]
+    ok(send(p, flow) == 204 and send(p, {**flow, "bytes_out": 99, "age_s": 31}) == 204, "flow reports are accepted")
+    ok(sql("SELECT s.name, community_id, bytes_out, round(extract(epoch FROM now() - started_at)) BETWEEN 30 AND 32 FROM ngfw.active_connections JOIN ngfw.sensors s USING (sensor_id)")
+       == "probe|1:LqvAOdfYi+QtXD+xaALev1kr/8Q=|99|t", "and stored once per flow, with the community ID that Suricata computes")
+    ok(sql("SELECT count(*), max(tier1_confidence), max(dpi_status::text) FROM ngfw.suspicious_events") == "1|0.5|pending", "a suspicious flow becomes an event that waits for DPI")
+    ok([send(p, {**flow, k: v}) for k, v in (("score", 70000), ("src_ip", "::1"), ("verdict", "x"), ("age_s", -1))] == [400] * 4 and send(p, *[flow] * 501) == 400, "impossible reports: 400")
+    ok(send(Peer("unregistered"), flow) == 403 and send(Peer(None), flow) == 401, "strangers cannot report")
+    ok(sql("SELECT count(*) FROM pg_inherits WHERE inhparent = 'ngfw.flow_decisions'::regclass") >= "4", "partitions exist for the days ahead")
 
 
 def crowd():
@@ -658,7 +673,7 @@ try:
             job.result()
     print("ok    SQL schema tests on this PostgreSQL")
     api = serve()
-    for test in (access, publishing, polling, reports, crowd, real_sensor, signing, enrolment):
+    for test in (access, publishing, polling, reports, flows, crowd, real_sensor, signing, enrolment):
         test()
     api.send_signal(signal.SIGTERM)
     ok(api.wait(5) == 0, "SIGTERM stops control-api")

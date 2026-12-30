@@ -36,13 +36,15 @@ outputs:
   - eve-log:
       enabled: yes
       filetype: regular
-      filename: eve.json
+      filename: eve-%Y%m%d-%H%M%S.json   # dpi-worker reads and deletes them
+      rotate-interval: hour
       community-id: true
       types:
         - alert
         - anomaly
-        - stats: { totals: yes, threads: no }
-stats: { enabled: yes, interval: 60 }
+        - flow
+        - stats: { totals: yes, threads: no, null-values: no }
+stats: { enabled: yes, interval: 10 }   # dpi-worker takes silence for a failure
 
 logging:
   default-log-level: notice

@@ -73,6 +73,7 @@ With `--control-url`, `sensord` fetches bundles over mutual TLS 1.3. `--tls` (de
 |---|---|
 | `GET /v1/bundles?acl_after=N&model_after=M&wait=50[&refused=sha256,...]` | 200 with one bundle newer than N or M, or 204 after at most `wait` seconds. Skip the hashes in `refused` |
 | `POST /v1/events`, a JSON array | 2xx. Entries have `sensor_event_id`, `kind` (`bundle_applied`, `bundle_rejected` or `breaker_open`), `occurred_at_unix` and `detail`. IDs may repeat after a lost answer |
+| `POST /v1/telemetry`, a JSON array | 2xx. One entry per flow, defined in [telemetry.rs](crates/sensord/src/telemetry.rs). A repeated `uid` updates the flow. After 404 or 429 the sensor pauses for 10 minutes |
 | `POST /v1/enroll`, without a client certificate | 200 with a certificate chain (PEM). The request is defined in [enroll.rs](crates/fw-bundle/src/enroll.rs) |
 | `POST /v1/renew` | The same, for a sensor that has a certificate |
 
@@ -86,6 +87,14 @@ With `--control-url`, `sensord` fetches bundles over mutual TLS 1.3. `--tls` (de
 * `ngfwctl stats` shows `control_plane`: `connected`, `last_contact_s`, `error` and `certificate_expires_unix`.
 
 The TLS library is rustls with `ring`, which has no post-quantum key exchange. The bundles are signed separately and are not secret.
+
+## Flow reports
+
+With `--control-url`, `sensord` reports flows to the control plane: addresses, ports, sizes, times, and the verdict with its score and model. **No names, no payload.** Flows that an ACL allows or denies are not reported.
+
+* Suspicious and blocked flows are reported within about 7 s, harmless ones when they end or after 10 s, and open ones again every 1 to 5 minutes.
+* Enforcement never waits for this. While the control plane is away, up to 65,536 flows (8,192 with `--edge`) are kept in memory; more are lost and counted.
+* `ngfwctl stats` shows `telemetry`: `tracked_flows`, `reported` and `lost`.
 
 ## Real-time priority
 
@@ -115,7 +124,7 @@ The kernel copies only the client's first packets (8 for TCP, 6 for QUIC) and DN
 
 ## Not built yet
 
-* Telemetry, DPI flow blocks and key-ring updates over the same connection.
+* DPI flow blocks, rule hit counts and key-ring updates over the same connection.
 * Destination reputation (needs a signed list from the control plane) and payload entropy. A model that needs them is refused at load. The example manifest in `harness/` uses reputation, so it is still refused.
 * Shadow stage (refused), WASM and ONNX backends, thresholds bounds from the model manifest.
 * nftables backend for routers without eBPF, ACLs on the WAN interface.

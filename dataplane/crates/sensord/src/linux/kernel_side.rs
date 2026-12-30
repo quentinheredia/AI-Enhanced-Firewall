@@ -62,9 +62,11 @@ impl ContextMaps {
     }
 }
 
+pub type FlowMap = HashMap<MapData, FlowKey, FlowState>;
+
 /// Everything the control thread touches.
 pub struct ControlMaps {
-    pub flows: HashMap<MapData, FlowKey, FlowState>,
+    pub flows: FlowMap,
     pub verdicts: HashMap<MapData, FlowKey, FlowVerdict>,
     pub blocked: HashMap<MapData, FlowKey, Block>,
     pub context: ContextMaps,
@@ -200,6 +202,10 @@ impl Kernel {
         })
     }
 
+    pub fn flow_map(&self) -> Res<FlowMap> {
+        Ok(HashMap::try_from(Map::LruHashMap(self.open("flows")?))?)
+    }
+
     fn context_maps(&self) -> Res<ContextMaps> {
         Ok(ContextMaps {
             tls: HashMap::try_from(Map::LruHashMap(self.open("tls")?))?,
@@ -210,7 +216,7 @@ impl Kernel {
     pub fn control_maps(&self) -> Res<ControlMaps> {
         Ok(ControlMaps {
             context: self.context_maps()?,
-            flows: HashMap::try_from(Map::LruHashMap(self.open("flows")?))?,
+            flows: self.flow_map()?,
             verdicts: HashMap::try_from(Map::LruHashMap(self.open("verdicts")?))?,
             blocked: HashMap::try_from(Map::HashMap(self.open("blocked")?))?,
             active: Array::try_from(Map::Array(self.open("active")?))?,

@@ -12,14 +12,14 @@
 | Control plane | [controlplane/README](controlplane/README.md) | [control-api](controlplane/src/server.rs), [signer](controlplane/src/bin/signer.rs), SQL for [signing](db/signing.sql) and [enrolment](db/enrolment.sql), [end-to-end test](controlplane/tests/e2e.py) |
 | Data plane | [dataplane/README](dataplane/README.md) | [eBPF](dataplane/bpf/sensor.bpf.c), [sensord](dataplane/crates/sensord/src/main.rs), [end-to-end test](dataplane/tests/e2e.py) |
 
-The data plane works in a lab but is incomplete; its README lists what is missing. Of the control plane, the sensor side of `control-api` and the signer exist: a change to the `acls` table or an activated model reaches the sensors, which enrol with a one-time token and renew their certificates themselves. The other `ngfw/*` services in the Compose file still have to be built.
+The data plane works in a lab but is incomplete; its README lists what is missing. Of the control plane, these parts exist: the sensor side of `control-api`, the signer, `alert-engine` and `dpi-worker`. A change to the `acls` table or an activated model reaches the sensors, which enrol with a one-time token and renew their certificates themselves. What sensors and Suricata find is stored, and people are told by mail, Slack or Teams. The other `ngfw/*` services in the Compose file still have to be built.
 
 ## Run the tests
 
 SQL, on an empty scratch database (PostgreSQL 16+). The tests roll back, but the schema files create roles for the whole server:
 
 ```bash
-createdb ngfw_test && psql -v ON_ERROR_STOP=1 -d ngfw_test -f db/schema.sql -f db/alerting.sql -f db/model_harness.sql -f db/signing.sql -f db/enrolment.sql -f db/alert_engine.sql -f db/test_schema.sql -f db/test_alerting.sql -f db/test_model_harness.sql
+createdb ngfw_test && psql -v ON_ERROR_STOP=1 -d ngfw_test -f db/schema.sql -f db/alerting.sql -f db/model_harness.sql -f db/signing.sql -f db/enrolment.sql -f db/alert_engine.sql -f db/telemetry.sql -f db/test_schema.sql -f db/test_alerting.sql -f db/test_model_harness.sql
 ```
 
 Tree evaluator:

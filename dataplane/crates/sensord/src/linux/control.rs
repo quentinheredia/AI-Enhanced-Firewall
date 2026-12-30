@@ -337,6 +337,14 @@ impl Control {
             "model_sha256": self.model.as_ref().map(|m| hex(&m.sha256)),
             "breaker_open": active.is_some_and(|a| a.breaker.is_open()),
             "rules": rules,
+            "telemetry": self.delivery.as_ref().and_then(|(_, shared)| {
+                let t = shared.tracker()?;
+                Some(serde_json::json!({
+                    "tracked_flows": t.len(),
+                    "reported": t.reported,
+                    "lost": t.lost + load(&self.shared.unreported),
+                }))
+            }),
             "control_plane": self.delivery.as_ref().map(|(_, shared)| {
                 let s = shared.status();
                 serde_json::json!({

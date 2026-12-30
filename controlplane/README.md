@@ -4,13 +4,14 @@
 |---|---|
 | `signer` | Turns the `acls` table and activated models into signed bundles, and issues sensor certificates. The only holder of both keys; needs no network |
 | `alert-engine` | Evaluates [rules.yaml](../agent/rules.yaml) and tells people by mail, Slack and Teams |
-| `control-api` | Delivers the bundles to sensors and stores the events they report, over mutual TLS 1.3 |
+| `dpi-worker` | Reads what Suricata found and connects it with the flows that sensors report. Needs no network |
+| `control-api` | Delivers the bundles to sensors and stores the events and flows they report, over mutual TLS 1.3 |
 
 `control-api serve` has no signing key and a database role that cannot write rules or models. Whoever takes it over can withhold bundles, but not change a sensor's policy.
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql` and `db/alert_engine.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer` and `ngfw_alert` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply the last three files.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql` and `db/telemetry.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert` and `ngfw_dpi` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last four files that are missing.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -123,7 +124,31 @@ control-api ack --by jane 7d9f1c52
 * Messages contain internal addresses and sensor names, which Slack, Teams and your mail provider can then read.
 * A crash during delivery can produce one duplicate, with the same message number.
 
-**Which rules can fire today:** `SYS-001` (bundle rejected), `SYS-002` (model stopped by its circuit breaker), `SYS-003` (sensor silent) and `SYS-005` (certificate expiring), plus `SYS-000`, which reports a rule that fails. The others are evaluated too, but no program writes their data yet: they need telemetry from `sensord`, `dpi-worker` or `ml-worker`.
+**Which rules can fire today:** `SYS-001` (bundle rejected), `SYS-002` (model stopped by its circuit breaker), `SYS-003` (sensor silent), `SYS-004` (DPI not inspecting), `SYS-005` (certificate expiring), and `SYS-000`, which reports a rule that fails. Of the detections:
+
+| Rule | Needs |
+|---|---|
+| `DET-001`: DPI found a threat that Tier 1 had not blocked | Suricata rules. No model |
+| `DET-003`: many blocked connections from one host | An active model. Connections refused by an ACL do not count |
+| `DET-004`: suspicious connection for over an hour | An active model |
+| `DET-002`: endpoint alert on a flow that Tier 1 called benign | An EDR or SIEM. **Cannot fire yet:** there is no endpoint that takes its alerts |
+
+`MOD-001` cannot fire either: it needs `ml-worker` and labels from people. `MOD-002` counts suspicious events that nobody has triaged; for that there is only SQL so far.
+
+## Deep packet inspection
+
+```bash
+dpi-worker run --sensor gateway --eve /var/log/suricata
+```
+
+`--sensor` names the sensor whose traffic Suricata sees; both must run on the same machine. In [suricata.yaml](../deploy/suricata/suricata.yaml), the file names, `alert`, `flow` and `stats` matter.
+
+* **Only Suricata rules of severity 1 count as proof**, for example `classtype:trojan-activity` or `priority:1`. A rule with neither has severity 3. Others only add information to flows that are already suspicious. `--malicious-severity 2` includes the next level.
+* An event in `ngfw.suspicious_events` ends as `malicious`; `clean` (all of it was readable, and no rule matched); `inconclusive` (encrypted, too long, or no rules loaded); or `shed` (DPI was not working).
+* A match on a flow that no sensor reports is stored after 20 s without Tier 1's opinion. It is never dropped.
+* **`SYS-004`** fires when Suricata loses 5% of its packets, or shows no sign of life for 2 minutes. Loading many rules can take that long; `--down-after` changes it. If `dpi-worker` itself stops, nothing reports that.
+* `dpi-worker` deletes Suricata's files after a day, or earlier beyond 2 GB, but never one it has not read. **While it is stopped, they pile up.**
+* It remembers its place in the database, so a restart loses nothing and stores nothing twice.
 
 ## Change the signing key
 
@@ -161,7 +186,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 * Shadow bundles are never made or sent, because `sensord` cannot use them yet.
 * Each certificate has one live connection; a new one closes the old. Connections end after 12 hours so that certificate expiry takes effect.
 * Clients without a certificate can only enrol: at most 32 at a time, for at most 60 s each. A sensor can ask for 5 certificates per hour, a token for 20.
-* Limits: 256 handshakes at a time, 100 events per request, 600 events per sensor and hour (kept in memory, so a restart resets it). Further events that hour are lost.
+* Limits: 256 handshakes at a time, 100 events per request, 600 events and 3 million flows per sensor and hour (kept in memory, so a restart resets it). Further events that hour are lost.
+* **Flows:** with a model, every connection gets a row in `flow_decisions`, about 300 bytes, kept for 7 days. `active_connections` holds the open ones.
 * While PostgreSQL is down, sensors get 503 and retry. Their enforcement is not affected.
 
 ## Test
@@ -170,8 +196,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 cargo test && ./run-linux.sh
 ```
 
-`run-linux.sh` runs the SQL tests, all three programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
+`run-linux.sh` runs the SQL tests, all four programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
 
 ## Not built yet
 
-AI-written summaries for alerts, shadow and canary releases, telemetry, DPI flow verdicts, webhooks, and the dashboard API.
+AI-written summaries for alerts, shadow and canary releases, webhooks for EDR and SIEM, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.

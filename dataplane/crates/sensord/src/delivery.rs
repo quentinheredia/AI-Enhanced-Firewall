@@ -6,6 +6,7 @@
 
 use crate::identity::{certificates, Identity, Pair};
 use crate::log;
+use crate::telemetry::{Tracker, BATCH};
 use fw_bundle::{enroll, hex, sha256};
 use rustls::crypto::{ring, CryptoProvider};
 use rustls::pki_types::{ServerName, UnixTime};
@@ -17,12 +18,18 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const MAX_BUNDLE: usize = 48 << 20;
 /// How long the server may hold a request open when it has nothing new.
 const HOLD_S: u64 = 50;
+/// The same while flows are reported, which happens between two polls.
+const HOLD_REPORTING_S: u64 = 5;
+/// Batches of flows between two polls, so that bundles never wait long.
+const MAX_BATCHES: usize = 20;
+/// Pause after a control plane said that it takes no flows.
+const REPORT_AGAIN: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(HOLD_S + 25);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -79,11 +86,19 @@ pub struct Shared {
     /// Sequences now in force: ACL, model.
     pub sequences: [AtomicU64; 2],
     pub status: Mutex<Status>,
+    /// Flows to report. Absent if nobody collects them.
+    tracker: Option<Arc<Mutex<Tracker>>>,
     /// Waiting for the delivery thread: kind, message, Unix time.
     incidents: Mutex<Vec<(&'static str, &'static str, u64)>>,
 }
 
 impl Shared {
+    pub fn reporting(tracker: Arc<Mutex<Tracker>>) -> Self {
+        Self {
+            tracker: Some(tracker),
+            ..Self::default()
+        }
+    }
     /// Reports something other than a bundle to the control plane. It is sent after the
     /// current poll, so within a minute.
     pub fn report(&self, kind: &'static str, message: &'static str) {
@@ -97,6 +112,10 @@ impl Shared {
     }
     fn update(&self, change: impl FnOnce(&mut Status)) {
         change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    pub fn tracker(&self) -> Option<MutexGuard<'_, Tracker>> {
+        let tracker = self.tracker.as_ref()?;
+        Some(tracker.lock().unwrap_or_else(|e| e.into_inner()))
     }
     pub fn status(&self) -> Status {
         self.status
@@ -293,6 +312,8 @@ pub struct Client {
     failures: u32,
     renew_after: Instant,
     strikes: u32,
+    report_after: Instant,
+    loss_reported: u64,
 }
 
 impl Client {
@@ -311,6 +332,8 @@ impl Client {
             failures: 0,
             renew_after: Instant::now(),
             strikes: 0,
+            report_after: Instant::now(),
+            loss_reported: 0,
         }
     }
 
@@ -363,6 +386,9 @@ impl Client {
         let mut stream = self.connect_with_identity()?;
         loop {
             if !self.send_events(&mut stream)? {
+                return Ok(());
+            }
+            if !self.send_flows(&mut stream)? {
                 return Ok(());
             }
             if self.renew(&mut stream)? {
@@ -575,7 +601,11 @@ impl Client {
             .iter()
             .filter(|(_, t)| t.elapsed() < REFUSAL_LASTS)
             .collect();
-        let mut path = format!("/v1/bundles?acl_after={acl}&model_after={model}&wait={HOLD_S}");
+        let hold = match &self.shared.tracker {
+            Some(_) => HOLD_REPORTING_S,
+            None => HOLD_S,
+        };
+        let mut path = format!("/v1/bundles?acl_after={acl}&model_after={model}&wait={hold}");
         for (i, (hash, _)) in refused.iter().enumerate() {
             path += if i == 0 { "&refused=" } else { "," };
             path += &hex(hash);
@@ -673,6 +703,53 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Like events, flows must never stop bundles. What the server could not store stays in
+    /// the tracker for the next round. False if the connection is closed afterwards.
+    fn send_flows(&mut self, stream: &mut Stream) -> Res<bool> {
+        let Some(tracker) = self.shared.tracker.clone() else {
+            return Ok(true);
+        };
+        let lock = || tracker.lock().unwrap_or_else(|e| e.into_inner());
+        if Instant::now() < self.report_after {
+            return Ok(true);
+        }
+        for _ in 0..MAX_BATCHES {
+            let batch = lock().batch(BATCH);
+            if batch.flows.is_empty() {
+                break;
+            }
+            let body = serde_json::to_vec(&batch.flows)?;
+            let response = self.request(stream, "POST", "/v1/telemetry", &body)?;
+            match response.status {
+                200..=299 => lock().confirm(&batch),
+                404 | 429 => {
+                    log("warn", "telemetry_paused", &refusal(&response));
+                    self.report_after = Instant::now() + REPORT_AGAIN;
+                }
+                400..=499 => {
+                    log("warn", "telemetry_refused", &refusal(&response));
+                    lock().discard(&batch);
+                }
+                _ => return Ok(response.keep_open),
+            }
+            if !response.keep_open {
+                return Ok(false);
+            }
+            if Instant::now() < self.report_after {
+                break;
+            }
+        }
+        let lost = lock().lost;
+        if self.loss_reported == 0 && lost > 0 {
+            self.shared
+                .report("telemetry_dropped", "some flows are missing in the reports");
+        }
+        self.loss_reported = lost;
+        Ok(true)
+    }
+}
+
 /// ring is deprecated in rustls because it has no post-quantum key exchange. It is kept for
 /// small routers, where aws-lc-rs is too large. Bundles are authenticated by their own
 /// signatures and are not secret, so recording this traffic for later gains little.
@@ -685,7 +762,7 @@ fn backoff(failures: u32) -> Duration {
     Duration::from_secs(1 << failures.saturating_sub(1).min(10)).min(MAX_BACKOFF)
 }
 
-fn uuid(mut b: [u8; 16]) -> String {
+pub(crate) fn uuid(mut b: [u8; 16]) -> String {
     b[6] = b[6] & 0x0f | 0x40;
     b[8] = b[8] & 0x3f | 0x80;
     let h = hex(&b);

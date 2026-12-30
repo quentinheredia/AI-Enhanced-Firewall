@@ -6,8 +6,10 @@ use super::{log, now_ns};
 use crate::kernel::{
     Block, Capture, Event, FlowVerdict, CAPTURE_DNS, CAPTURE_QUIC, CAPTURE_TCP, SOURCE_TIER1,
 };
+use crate::telemetry::Judged;
 use crate::{dns, features, reassembly::Reassembler, stats::Histogram};
 use aya::maps::{MapData, RingBuf};
+use crossbeam_queue::ArrayQueue;
 use fw_model::slots::{HotWorker, Slots};
 use fw_model::Verdict;
 use std::os::fd::AsRawFd;
@@ -28,6 +30,9 @@ pub struct Shared {
     pub map_errors: AtomicU64,
     /// Set by this thread, reported and cleared by the control thread.
     pub breaker_opened: AtomicBool,
+    /// For the control plane, if there is one. When it is full, decisions go unreported.
+    pub judged: Option<ArrayQueue<Judged>>,
+    pub unreported: AtomicU64,
 }
 
 pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
@@ -77,9 +82,19 @@ pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
                 shared.breaker_opened.store(true, Relaxed);
             }
             let now = now_ns();
+            let judged = Judged {
+                key: event.key,
+                flow: event.flow,
+                verdict: decision.verdict,
+                score: decision.score.score_q16,
+                latency_us: (now.saturating_sub(event.trigger_ns) / 1000).min(i32::MAX as u64)
+                    as u32,
+                model: decision.verdict.and_then(|_| worker.model()),
+            };
             let result = match decision.verdict {
                 None => {
                     shared.undecided.fetch_add(1, Relaxed);
+                    report(shared, judged);
                     continue;
                 }
                 Some(Verdict::Drop) => maps.blocked.insert(
@@ -106,6 +121,7 @@ pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
                     .record(now_ns().saturating_sub(event.trigger_ns));
                 shared.decisions.fetch_add(1, Relaxed);
             }
+            report(shared, judged);
         }
         let captures = read_captures(&mut maps.captures, &mut maps.context, &mut hellos, shared);
         if pacer.is_due(now_ns()) {
@@ -114,6 +130,16 @@ pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
             // SAFETY: two valid pollfds. Returns at once if an event is waiting.
             pacer.waiting(|| unsafe { libc::poll(poll.as_mut_ptr(), 2, POLL_MS) });
         }
+    }
+}
+
+fn report(shared: &Shared, judged: Judged) {
+    if shared
+        .judged
+        .as_ref()
+        .is_some_and(|q| q.push(judged).is_err())
+    {
+        shared.unreported.fetch_add(1, Relaxed);
     }
 }
 

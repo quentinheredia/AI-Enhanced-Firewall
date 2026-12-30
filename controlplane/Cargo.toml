@@ -22,6 +22,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 uuid = { version = "1.26.1", features = ["serde"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
 ring = "0.17.14"
+base64 = "0.22.1"
 time = "0.3.55"
 serde_yaml_ng = "0.10.0"
 lettre = { version = "0.11.27", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs"] }

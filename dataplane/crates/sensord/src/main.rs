@@ -18,13 +18,16 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 fn run() -> sensord::linux::kernel_side::Res<()> {
+    use crossbeam_queue::ArrayQueue;
     use fw_bundle::{keys::KeyRing, model::Device};
     use fw_model::tree::Limits;
     use sensord::delivery::{self, Endpoint};
-    use sensord::linux::{control, hot, kernel_side, log, realtime as realtime_priority, socket};
-    use sensord::{features, store::Store};
+    use sensord::linux::{
+        self, control, hot, kernel_side, log, realtime as realtime_priority, socket,
+    };
+    use sensord::{features, store::Store, telemetry::Tracker};
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     let mut args = std::env::args().skip(1).peekable();
     let detach = args.next_if(|a| a == "detach").is_some();
@@ -105,7 +108,13 @@ fn run() -> sensord::linux::kernel_side::Res<()> {
 
     let mut kernel = kernel_side::Kernel::load(&pins)?;
     let hot_maps = kernel.hot_maps()?;
-    let shared = Arc::new(hot::Shared::default());
+    let shared = Arc::new(hot::Shared {
+        judged: settings
+            .is_some()
+            .then(|| ArrayQueue::new(if edge { 2048 } else { 16_384 })),
+        ..Default::default()
+    });
+    let decisions = shared.clone();
     let setup = control::Setup {
         shared: shared.clone(),
         store,
@@ -123,7 +132,14 @@ fn run() -> sensord::linux::kernel_side::Res<()> {
     control.start()?;
     control.kernel.attach(&lan)?;
     if let Some(settings) = settings {
-        let shared = Arc::new(delivery::Shared::default());
+        let boot = std::fs::read("/proc/sys/kernel/random/boot_id")?;
+        let limit = if edge { 8192 } else { 65_536 };
+        let tracker = Arc::new(Mutex::new(Tracker::new(&boot, limit)));
+        let shared = Arc::new(delivery::Shared::reporting(tracker.clone()));
+        let flows = control.kernel.flow_map()?;
+        std::thread::Builder::new()
+            .name("telemetry".into())
+            .spawn(move || linux::collect(&decisions, &tracker, &flows))?;
         let (jobs, inbox) = std::sync::mpsc::sync_channel(1);
         control.set_delivery(inbox, shared.clone());
         let client = delivery::Client::new(settings, shared, Some(jobs));

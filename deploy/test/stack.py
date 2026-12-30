@@ -3,6 +3,7 @@
 
     ns cli (10.1.0.2) -- lan0 [this host routes; the stack runs here] wan0 -- ns srv (10.2.0.2)
 """
+import concurrent.futures
 import http.server
 import json
 import os
@@ -82,7 +83,7 @@ def stats():
 
 
 def eve():
-    return [json.loads(line) for line in sh("docker compose exec -T suricata cat /var/log/suricata/eve.json").splitlines()]
+    return [json.loads(line) for line in sh("docker compose exec -T suricata sh -c 'cat /var/log/suricata/eve-*.json'").splitlines() if line.endswith("}")]
 
 
 def network():
@@ -141,7 +142,7 @@ def main():
     sh(documented("start"), timeout=170)
     ok(True, f"the documented start commands work ({time.time() - start:.0f} s with setup)")
     running = lambda: {c["Service"]: (c["State"], c["Health"], c["RunningFor"]) for c in map(json.loads, sh("docker compose ps -a --format json").splitlines())}
-    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine"}, "the six services that exist run")
+    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine", "dpi-worker"}, "the seven services that exist run")
     restarts = lambda: sh("docker inspect -f '{{.Name}} {{.RestartCount}}' $(docker compose ps -aq)")
     ok(re.findall(r" [1-9]", restarts()) == [], "none of them needed a restart")
 
@@ -185,21 +186,39 @@ def main():
     ok(alert and "acknowledged" in sh(f"docker compose run --rm -T admin ack --by jane {alert[1]}"), "the alert can be listed and acknowledged")
 
     # DPI. The model finds port 8443 suspicious; of harmless connections only the start is mirrored.
-    open(f"{DEPLOY}/suricata/rules/test.rules", "w").write('alert tcp any any -> any 8443 (msg:"stack test"; flow:to_server; content:"EVIL-MARKER"; sid:1000001; rev:1;)\n')
+    open(f"{DEPLOY}/suricata/rules/test.rules", "w").write('alert tcp any any -> any 8443 (msg:"stack test"; flow:to_server; content:"EVIL-MARKER"; classtype:trojan-activity; sid:1000001; rev:1;)\n')
     sh("docker compose restart suricata")
     ok(wait_for(lambda: talk(8443, "EVIL-MARKER") and [e for e in eve() if e["event_type"] == "alert"], 30), "Suricata raises an alert for mirrored traffic")
     alerts = [e for e in eve() if e["event_type"] == "alert"]
     ok(alerts and alerts[0]["src_ip"] == "10.1.0.2" and "community_id" in alerts[0], "with the right addresses and a community ID")
     ok(sh("docker compose exec -T suricata sh -c 'grep ^Uid: /proc/1/status'").split()[1] != "0", "and does not run as root")
 
+    # Detections, from packets to somebody's screen.
+    told = lambda *words: [body for path, body in posted if all(w in body for w in words)]
+    start = time.time()
+    ok(wait_for(lambda: told("Payload-confirmed threat", "10.1.0.2"), 50), f"DET-001: people hear of the connection that Suricata found ({time.time() - start:.0f} s)")
+    ok("stack test" in told("Payload-confirmed threat")[0] and "suspicious" in told("Payload-confirmed threat")[0], "with the name of the rule and Tier 1's opinion")
+    ok(sql("SELECT DISTINCT d.tier1_verdict FROM ngfw.flow_decisions d WHERE dst_port = 8080 UNION SELECT 'malicious' FROM ngfw.flow_decisions WHERE dst_port = 4444 AND flow_ended_at IS NOT NULL ORDER BY 1") == "benign\nmalicious",
+       "harmless and blocked connections are recorded as well")
+    held = subprocess.Popen(["ip", "netns", "exec", "cli", "python3", "-c", "import socket, time\ns = socket.create_connection(('10.2.0.2', 8443))\nwhile 1: s.sendall(b'x' * 100); s.recv(4096); time.sleep(0.5)"])
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        ok(not any(pool.map(lambda _: talk(4444), range(55))), "55 connections are blocked")
+    start = time.time()
+    ok(wait_for(lambda: told("Many blocked flows", "10.1.0.2"), 50), f"DET-003: people hear of the host that made them ({time.time() - start:.0f} s)")
+    ok(wait_for(lambda: sql("UPDATE ngfw.active_connections SET started_at = started_at - interval '1 hour' WHERE dst_port = 8443 AND ended_at IS NULL AND verdict = 'suspicious' RETURNING 1")), "a suspicious connection stays open (made an hour older here)")
+    ok(wait_for(lambda: told("Long-lived suspicious", "10.2.0.2"), 50), "DET-004: people hear of it")
+    held.kill()
+    ok(wait_for(lambda: sql("SELECT count(*) FROM ngfw.active_connections WHERE dst_port = 8443 AND ended_at IS NULL") == "0", 30), "its end is noticed")
+    ok(stats()["telemetry"]["lost"] == 0, "no flow report was lost")
+
     # Isolation.
     networks = lambda service: sh(f"docker inspect -f '{{{{.HostConfig.NetworkMode}}}}' $(docker compose ps -q {service})")
-    ok(networks("signer") == "none", "the signer has no network")
+    ok(networks("signer") == networks("dpi-worker") == "none", "the signer and dpi-worker have no network")
     listening = {line.split()[3] for line in sh("ss -Htln '( sport = :8443 or sport = :5432 )'").splitlines()}
     ok(listening == {"127.0.0.1:8443", "192.0.2.10:8443"}, "only port 8443 is published, on two addresses")
 
     # Failures.
-    sh("docker compose stop control-api postgres signer suricata alert-engine")
+    sh("docker compose stop control-api postgres signer suricata alert-engine dpi-worker")
     ok(talk() and not talk(25), "with everything but sensord stopped, traffic flows and rules hold")
     start = time.time()
     sh("docker compose stop sensord")
@@ -223,7 +242,7 @@ try:
 except (RuntimeError, subprocess.TimeoutExpired) as e:
     ok(False, str(e))
 if failures:
-    for service in ("postgres", "control-api", "signer", "alert-engine", "sensord", "suricata"):
+    for service in ("postgres", "control-api", "signer", "alert-engine", "dpi-worker", "sensord", "suricata"):
         print(f"--- {service}\n" + sh(f"docker compose logs --no-color --no-log-prefix --tail 25 {service} 2>&1", check=False))
 print(f"\n{len(failures)} failed" if failures else "\nall passed")
 os._exit(bool(failures))

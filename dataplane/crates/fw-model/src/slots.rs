@@ -106,6 +106,11 @@ impl HotWorker {
         }
     }
 
+    /// Hash of the model that made the last decision.
+    pub fn model(&self) -> Option<[u8; 32]> {
+        self.current.as_ref().map(|(loaded, _)| loaded.sha256)
+    }
+
     /// Does not allocate, lock or free memory.
     pub fn decide(&mut self, slots: &Slots, x: &FeatureVector) -> Decision {
         let generation = slots.generation.load(Ordering::Acquire);
