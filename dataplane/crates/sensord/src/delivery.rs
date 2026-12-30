@@ -79,9 +79,22 @@ pub struct Shared {
     /// Sequences now in force: ACL, model.
     pub sequences: [AtomicU64; 2],
     pub status: Mutex<Status>,
+    /// Waiting for the delivery thread: kind, message, Unix time.
+    incidents: Mutex<Vec<(&'static str, &'static str, u64)>>,
 }
 
 impl Shared {
+    /// Reports something other than a bundle to the control plane. It is sent after the
+    /// current poll, so within a minute.
+    pub fn report(&self, kind: &'static str, message: &'static str) {
+        let mut waiting = self.incidents.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.len() < MAX_EVENTS {
+            waiting.push((kind, message, Clock::system()));
+        }
+    }
+    fn take_incidents(&self) -> Vec<(&'static str, &'static str, u64)> {
+        std::mem::take(&mut *self.incidents.lock().unwrap_or_else(|e| e.into_inner()))
+    }
     fn update(&self, change: impl FnOnce(&mut Status)) {
         change(&mut self.status.lock().unwrap_or_else(|e| e.into_inner()));
     }
@@ -608,25 +621,37 @@ impl Client {
             }
             self.refused.push_back((hash, Instant::now()));
         }
+        let detail = serde_json::json!({
+            "bundle_sha256": hex(&hash),
+            "message": detail.chars().take(500).collect::<String>(),
+        });
+        self.add_event(kind, Clock::system(), detail);
+        Ok(())
+    }
+
+    /// Fields of ngfw.sensor_events. The server takes the sensor ID from the certificate.
+    fn add_event(&mut self, kind: &str, time: u64, detail: serde_json::Value) {
         if self.events.len() == MAX_EVENTS {
             self.events.pop_front();
         }
-        // Fields of ngfw.sensor_events. The server takes the sensor ID from the certificate.
         self.events.push_back(serde_json::json!({
             "sensor_event_id": uuid(self.random()),
             "kind": kind,
-            "occurred_at_unix": self.clock.at_least(Clock::system()),
-            "detail": {
-                "bundle_sha256": hex(&hash),
-                "message": detail.chars().take(500).collect::<String>(),
-            },
+            "occurred_at_unix": self.clock.at_least(time),
+            "detail": detail,
         }));
-        Ok(())
+    }
+
+    fn collect_incidents(&mut self) {
+        for (kind, message, time) in self.shared.take_incidents() {
+            self.add_event(kind, time, serde_json::json!({ "message": message }));
+        }
     }
 
     /// Reports must never stop bundles, so the server may refuse them. False if the
     /// connection is closed afterwards.
     fn send_events(&mut self, stream: &mut Stream) -> Res<bool> {
+        self.collect_incidents();
         if self.events.is_empty() {
             return Ok(true);
         }
@@ -766,6 +791,30 @@ mod tests {
             "X: a\r\n".repeat(100)
         ))
         .is_err());
+    }
+
+    #[test]
+    fn incidents_become_events_once() {
+        let shared = Arc::new(Shared::default());
+        let settings = Settings {
+            server: Endpoint::parse("https://fw.example").unwrap(),
+            tls_dir: "/nonexistent".into(),
+            clock_file: "/nonexistent/clock".into(),
+        };
+        let mut client = Client::new(settings, shared.clone(), None);
+        for _ in 0..2 * MAX_EVENTS {
+            shared.report("breaker_open", "bypassed");
+        }
+        client.collect_incidents();
+        client.collect_incidents();
+        assert_eq!(client.events.len(), MAX_EVENTS);
+        assert_eq!(client.events[0]["kind"], "breaker_open");
+        assert_eq!(client.events[0]["detail"]["message"], "bypassed");
+        assert!(client.events[0]["occurred_at_unix"].as_u64().unwrap() > 1_700_000_000);
+        assert_ne!(
+            client.events[0]["sensor_event_id"],
+            client.events[1]["sensor_event_id"]
+        );
     }
 
     #[test]

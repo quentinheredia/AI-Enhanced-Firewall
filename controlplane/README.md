@@ -3,13 +3,14 @@
 | Program | Task |
 |---|---|
 | `signer` | Turns the `acls` table and activated models into signed bundles, and issues sensor certificates. The only holder of both keys; needs no network |
+| `alert-engine` | Evaluates [rules.yaml](../agent/rules.yaml) and tells people by mail, Slack and Teams |
 | `control-api` | Delivers the bundles to sensors and stores the events they report, over mutual TLS 1.3 |
 
 `control-api serve` has no signing key and a database role that cannot write rules or models. Whoever takes it over can withhold bundles, but not change a sensor's policy.
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql` and `db/enrolment.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway` and `ngfw_signer` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply `db/signing.sql` and `db/enrolment.sql`.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql` and `db/alert_engine.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer` and `ngfw_alert` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply the last three files.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -29,7 +30,7 @@ signer run --key rel-2026-a.secret --key-id rel-2026-a --publishers publisher/ -
 control-api serve --cert server.pem --key server.key --client-ca ca.pem --listen 0.0.0.0:8443
 ```
 
-All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for `register` and `token`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
+All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for `register`, `token`, `alerts` and `ack`, `ngfw_alert` for `alert-engine`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
 
 6. **Enrol the sensors**, as described next.
 
@@ -90,6 +91,40 @@ VALUES ('no-smtp', 100, 'deny', 'outbound', 6, '[25,26)', 'jane', 'jane');
 
 A file that no longer matches the approved manifest is refused.
 
+## Alerts
+
+`alert-engine` checks the rules in [rules.yaml](../agent/rules.yaml) every 15 s. Who hears of what is described in the [design](../docs/05-reporting-agent.md#routing). Its database role reads redacted views and cannot change the firewall.
+
+Addresses and passwords are in a separate file with mode 0600. Leave out what you do not use; a missing channel is replaced by another one of the same person. The names are those in `rules.yaml`:
+
+```yaml
+smtp: { host: mail.example, port: 465, tls: implicit, user: ngfw, password: "...", from: "NGFW alerts <ngfw@mail.example>" }
+slack: { token: xoxb-... }          # a bot with the scope chat:write, invited to the channel
+targets:
+  soc-oncall: C0123456789           # Slack channel ID
+  soc-oncall-mail: oncall@mail.example
+  sec-lead: https://...             # Teams: URL of a "Workflows" webhook
+  sec-lead-mail: lead@mail.example
+```
+
+`tls` is `implicit` (port 465), `starttls` (port 587) or `none`, which refuses passwords. For servers with a private CA, pass a PEM file with `--ca`.
+
+```bash
+alert-engine test --rules agent/rules.yaml --destinations destinations.yaml
+alert-engine run --rules agent/rules.yaml --destinations destinations.yaml
+control-api alerts
+control-api ack --by jane 7d9f1c52
+```
+
+* `test` sends a message to every destination. `run` refuses to start if a rule does not fit the database.
+* **Take an alert with `ack`**, using the ID in the message. Otherwise the lead is told after 15 minutes (critical) or an hour (high), and reminders follow while the problem lasts.
+* **The daily digest comes even if nothing happened.** If it is missing, alerting is broken: nothing else reports a stopped engine or database.
+* Alerts resolve by themselves after some hours without a new event. Nobody is told that a problem has ended.
+* Messages contain internal addresses and sensor names, which Slack, Teams and your mail provider can then read.
+* A crash during delivery can produce one duplicate, with the same message number.
+
+**Which rules can fire today:** `SYS-001` (bundle rejected), `SYS-002` (model stopped by its circuit breaker), `SYS-003` (sensor silent) and `SYS-005` (certificate expiring), plus `SYS-000`, which reports a rule that fails. The others are evaluated too, but no program writes their data yet: they need telemetry from `sensord`, `dpi-worker` or `ml-worker`.
+
 ## Change the signing key
 
 1. Make a new key, and add its `.pub` to every sensor. Restart `sensord` there; enforcement continues meanwhile.
@@ -135,8 +170,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 cargo test && ./run-linux.sh
 ```
 
-`run-linux.sh` runs the SQL tests, both programs, PostgreSQL and a real `sensord` in a privileged container with its own network.
+`run-linux.sh` runs the SQL tests, all three programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
 
 ## Not built yet
 
-Shadow and canary releases, telemetry, DPI flow verdicts, webhooks, and the dashboard API.
+AI-written summaries for alerts, shadow and canary releases, telemetry, DPI flow verdicts, webhooks, and the dashboard API.

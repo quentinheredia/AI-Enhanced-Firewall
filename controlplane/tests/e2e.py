@@ -69,7 +69,7 @@ def database():
     sh(f"mkdir -p {WORK}/pg {WORK}/sock && chown postgres {WORK}/pg {WORK}/sock")
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
-    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment"))
+    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine"))
     tests = " ".join(f"-f {REPO}/db/test_{f}.sql" for f in ("schema", "alerting", "model_harness"))
     psql = f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres"
     sh(f"{psql} -d postgres -c 'CREATE DATABASE ngfw' -c 'CREATE DATABASE scratch'")

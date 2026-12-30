@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::{AsyncMessage, Client, Config, NoTls};
+use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use uuid::Uuid;
 
@@ -156,4 +157,11 @@ pub fn check_private(file: &str) -> Res<()> {
         return Err(format!("{file}: other users can access this key; use mode 0600").into());
     }
     Ok(())
+}
+
+/// ring is deprecated in rustls because it has no post-quantum key exchange. Sensors use it
+/// too, for its size; see dataplane/README.md.
+#[allow(deprecated)]
+pub fn crypto_provider() -> CryptoProvider {
+    ring::default_provider()
 }

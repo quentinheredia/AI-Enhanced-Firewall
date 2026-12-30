@@ -27,7 +27,8 @@ for i in dpi0 dpi1; do
 done
 # The host stack must ignore mirrored copies, otherwise it could answer or forward them
 tc qdisc replace dev dpi1 clsact
-tc filter show dev dpi1 ingress | grep -q matchall \
+# (No "| grep -q" here: it can end tc early, which pipefail then takes for a failure.)
+[[ $(tc filter show dev dpi1 ingress) == *matchall* ]] \
   || tc filter add dev dpi1 ingress prio 1 matchall action drop
 
 # Real packet sizes for the mirror
@@ -51,7 +52,7 @@ case "$MODE" in
   *) echo "MODE must be routed or bridge" >&2; exit 1 ;;
 esac
 
-if command -v iptables >/dev/null && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
+if command -v iptables >/dev/null && [[ $(iptables -S FORWARD 2>/dev/null) == *"-P FORWARD DROP"* ]]; then
   echo "warning: FORWARD policy is DROP (usually Docker). Routed traffic will be lost." >&2
   echo "         Set \"ip-forward-no-drop\": true in /etc/docker/daemon.json and reboot." >&2
 fi

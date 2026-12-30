@@ -3,65 +3,84 @@
 version: 1
 evaluation_interval: 15s
 
+# source      a view in schema agent
+# evidence    column that identifies an event; each one counts once. Without it the rule
+#             describes a state, which counts once every 5 minutes while it lasts.
+# when        SQL condition on the view's columns
+# dedup_by    columns that make it the same alert
 rules:
   # ---- Detections
   - id: DET-001
     name: Payload-confirmed threat was not blocked from the start
     source: agent.v_events
+    evidence: event_id
     when: "dpi_status = 'malicious' AND tier1_verdict <> 'malicious'"
     severity: critical
     dedup_by: [src_ip, dst_ip]
+    check: Find out which program on the source host opened this connection.
   - id: DET-002
     name: Endpoint alert on a flow Tier 1 called benign (false negative)
     source: agent.v_correlations
+    evidence: correlation_id
     when: "disposition = 'true_positive' AND tier1_verdict = 'benign'"
     severity: high
     severity_override: { when: "edr_severity >= 80", severity: critical }
     dedup_by: [host_ip, remote_ip]
+    check: Handle the endpoint alert first, then review why Tier 1 called the flow benign.
   - id: DET-003
     name: Many blocked flows from one internal host
     source: agent.v_block_counts_5m
     when: "blocked_flows >= 50"
     severity: high
     dedup_by: [src_ip]
+    check: Check the source host for malware, and whether the blocked destinations belong together.
   - id: DET-004
     name: Long-lived suspicious outbound connection
     source: agent.v_persistent
     when: "direction = 'outbound' AND verdict = 'suspicious' AND duration_s >= 3600"
     severity: medium
     dedup_by: [src_ip, dst_ip]
+    check: Find out which program on the source host keeps this connection open.
 
   # ---- Integrity and health of the firewall itself
   - id: SYS-001
     name: Sensor rejected a bundle (signature, replay or hash)
     source: agent.v_sensor_events
+    evidence: sensor_event_id
     when: "kind = 'bundle_rejected'"
     severity: critical
     dedup_by: [sensor_id]
+    check: Read the reason. A bad signature or an old sequence can mean that someone tampers with updates.
   - id: SYS-002
     name: Model circuit breaker opened
     source: agent.v_sensor_events
+    evidence: sensor_event_id
     when: "kind = 'breaker_open'"
     severity: critical
     dedup_by: [sensor_id]
+    check: Compare the model with the previous version. Until the breaker closes, Tier 1 is not scoring.
   - id: SYS-003
     name: Sensor silent
     source: agent.v_sensors
     when: "silent_s >= 120"
     severity: high
     dedup_by: [sensor_id]
+    check: Check power and network of the sensor. Its kernel keeps enforcing the last policy while it runs.
   - id: SYS-005
     name: Sensor certificate expires within 5 days (renewal is failing)
     source: agent.v_sensors
     when: "cert_days_left < 5"
     severity: high
     dedup_by: [sensor_id]
+    check: Look for certificate_not_renewed in the log of sensord. If the certificate expires, enrol the sensor again.
   - id: SYS-004
     name: DPI is not inspecting (level L3)
     source: agent.v_sensor_events
+    evidence: sensor_event_id
     when: "kind = 'dpi_level' AND (detail->>'level')::int >= 3"
     severity: high
     dedup_by: [sensor_id]
+    check: Check whether Suricata runs and keeps up with the mirrored traffic.
 
   # ---- Model governance, addressed to the Team Lead
   - id: MOD-001
@@ -71,6 +90,7 @@ rules:
     severity: high
     dedup_by: [model_version_id]
     roles: [team_lead]
+    check: Review recent blocks and consider rolling the model back.
   - id: MOD-002
     name: Triage backlog
     source: agent.v_triage_backlog
@@ -78,6 +98,7 @@ rules:
     severity: low
     dedup_by: [sensor_group]
     roles: [team_lead]
+    check: Assign someone to the open events.
 
 routing:            # used unless a rule sets `roles`
   critical: { security_engineer: [slack, email], team_lead: [teams] }
@@ -87,7 +108,9 @@ routing:            # used unless a rule sets `roles`
 role_overrides:     # how the Team Lead is reached when a rule names that role
   team_lead: { critical: [teams, email], high: [teams], medium: [email], low: [digest] }
 
-targets:            # names only; addresses and tokens live in deployment secrets
+# Names only. Addresses and tokens are in the destinations file. A channel that is not
+# configured there is replaced by another one of the same role.
+targets:
   security_engineer: { slack: soc-oncall, email: soc-oncall-mail, teams: soc-oncall-teams }
   team_lead:         { teams: sec-lead, email: sec-lead-mail, slack: sec-lead-dm }
 
@@ -101,18 +124,19 @@ dedup:
   renotify_after: { critical: 1h, high: 4h, medium: 24h, low: 24h }
   auto_resolve_after_quiet: { critical: 24h, high: 12h, medium: 6h, low: 6h }
 
-rate_limits:        # rolling hour, per role and channel
+rate_limits:        # messages per rolling hour, per role and channel
   critical: 20      # separate budget: noise from lower levels cannot use it up
-  other: 10
-  llm_calls_per_hour: 60
-  llm_calls_per_day: 400
-  on_exceeded: digest   # recorded as suppressed and listed in the next digest
+  other: 10         # beyond the limit, messages are held back and counted in the digest
 
-digest: { cron: "0 8 * * *", timezone: local }
+# Every day to each role, even if nothing happened: a missing digest means that alerting is
+# broken. It lists all alerts of the period, including those routed to `digest` only.
+digest:
+  at: "08:00"
+  timezone: UTC     # a PostgreSQL time zone name, such as Europe/Berlin
+  via: { security_engineer: email, team_lead: email }
 
+# Timeouts, 429 and 5xx are retried, honouring Retry-After; other refusals are final. After
+# the last attempt the message goes to the role's next channel.
 delivery:
-  max_attempts: 8
-  backoff: { initial: 5s, factor: 3, max: 15m, jitter: 0.2 }
-  retry_on: [timeout, "429", "5xx"]      # honour Retry-After
-  never_retry_on: ["400", "401", "403", "404"]
-  on_final_failure: next_channel_for_role
+  max_attempts: 8   # at most 8
+  backoff: { initial: 5s, factor: 3, max: 15m }

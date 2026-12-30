@@ -9,5 +9,9 @@ mounts=(-v "$PWD/..:/src" -v ngfw-cargo:/usr/local/cargo/registry -v ngfw-target
 docker run --rm "${mounts[@]}" $image bash -ec '
   cd /src/dataplane && CARGO_TARGET_DIR=/target cargo build -q --workspace --features fw-bundle/dev-tools
   cd /src/controlplane && CARGO_TARGET_DIR=/target/controlplane cargo build -q'
+# Independent of each other, so they run at the same time.
+docker run --rm "${mounts[@]}" $image timeout 150 python3 /src/controlplane/tests/alerts.py /target/controlplane/debug &
+alerts=$!
 docker run --rm "${mounts[@]}" --privileged $image \
-  timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug
+  timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug || { wait $alerts; exit 1; }
+wait $alerts

@@ -1,6 +1,6 @@
 # Run the stack on one host
 
-Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api` and `signer`. The services in the profile `planned`, and `modeld`, are designed but not written.
+Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api`, `signer` and `alert-engine`. The services in the profile `planned`, and `modeld`, are designed but not written.
 
 You need a dedicated Linux router with kernel 6.6 or later, Docker with Compose, `ethtool`, and OpenSSL 3. `sensord` runs on CPUs 2 and 3 and Suricata on 4 to 7; on a smaller machine set `SENSOR_CPUS` and `DPI_CPUS`.
 
@@ -30,7 +30,7 @@ SIGNING_KEY_ID=rel-2026-a
 END
 umask 077
 mkdir -p root-ca secrets models keys/api-tls keys/issuing-ca keys/sensor-tls keys/bundle-pub/release keys/bundle-pub/publisher
-for name in pg_superuser api_db gateway_db signer_db; do openssl rand -hex 32 > secrets/${name}_password; done
+for name in pg_superuser api_db gateway_db signer_db alert_db; do openssl rand -hex 32 > secrets/${name}_password; done
 chgrp 999 secrets/*_password && chmod 640 secrets/*_password   # group of postgres in its container
 
 P256="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
@@ -41,11 +41,20 @@ openssl req -x509 $P256 -subj "/CN=control-api" -days 365 $CA -addext basicConst
 cp root-ca/ca.pem keys/api-tls/
 cp root-ca/ca.pem keys/sensor-tls/
 
+cat > secrets/alert_destinations <<END
+smtp: { host: mail.example, port: 465, tls: implicit, user: ngfw, password: change-me, from: "NGFW alerts <ngfw@mail.example>" }
+targets:
+  soc-oncall-mail: you@mail.example
+  sec-lead-mail: you@mail.example
+END
+
 docker compose build
 docker run --rm --network none -v "$PWD/root-ca:/out" ngfw/signer:dev keygen --key-id rel-2026-a /out
 mv root-ca/rel-2026-a.secret secrets/bundle_signing_key
 mv root-ca/rel-2026-a.pub keys/bundle-pub/release/
 ```
+
+**Edit `secrets/alert_destinations`:** it says where alerts go. [Slack and Teams](../controlplane/README.md#alerts) work too.
 
 Move `root-ca/` to a machine that stays offline, with a copy of `secrets/bundle_signing_key`. **Whoever has the signing key controls every sensor.** What the keys are for: [control plane](../controlplane/README.md#certificates).
 
@@ -62,12 +71,19 @@ rm keys/sensor-tls/token
 docker compose up -d --wait
 ```
 
+Check that alerts reach you:
+
+```bash
+docker compose run --rm alert-engine test --rules /etc/ngfw/rules.yaml --destinations /run/secrets/alert_destinations
+```
+
 ## Operate
 
 | Task | How |
 |---|---|
 | Change rules, release models | [Control plane](../controlplane/README.md#change-the-policy). SQL: `docker compose exec postgres psql -U postgres ngfw`. Model files go to `models/`, their authors' public keys to `keys/bundle-pub/publisher/` |
 | See what the sensor does | `docker compose exec sensord ngfwctl stats --json` |
+| See and take alerts | `docker compose run --rm admin alerts`, then `docker compose run --rm admin ack --by YOU ID` |
 | Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included**, so without them it reports only protocol errors. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
 | Suricata alerts | `/var/log/suricata/eve.json` in the volume `eve`. Nothing reads or rotates it yet, so watch its size |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |

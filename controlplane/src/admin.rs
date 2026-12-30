@@ -82,6 +82,61 @@ pub async fn token(o: &Options) -> Res<()> {
     Ok(())
 }
 
+/// Lists the alerts that are not resolved.
+pub async fn alerts() -> Res<()> {
+    let rows = connect(&config()?)
+        .await?
+        .query(
+            "SELECT left(alert_id::text, 8), severity::text, status, occurrences, to_char(last_seen, 'YYYY-MM-DD HH24:MI TZ'),
+                    context->>'title', COALESCE('taken by ' || acknowledged_by, '')
+             FROM alerting.alerts a WHERE status <> 'resolved' ORDER BY a.severity DESC, last_seen DESC",
+            &[],
+        )
+        .await?;
+    for r in &rows {
+        let text = |i| r.get::<_, String>(i);
+        println!(
+            "{}  {:8}  {:12}  {:>5}x  {}  {}  {}",
+            text(0),
+            text(1),
+            text(2),
+            r.get::<_, i64>(3),
+            text(4),
+            text(5),
+            text(6)
+        );
+    }
+    if rows.is_empty() {
+        println!("no open alerts");
+    }
+    Ok(())
+}
+
+/// Takes an alert, named by the first characters of its ID: no more reminders or escalation,
+/// unless it gets more severe.
+pub async fn acknowledge(o: &Options) -> Res<()> {
+    let (alert, by) = (o.file()?, o.get("by")?);
+    if alert.len() < 8 || !alert.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("give at least 8 characters of the alert's ID".into());
+    }
+    let mut client = connect(&config()?).await?;
+    let t = client.transaction().await?;
+    let changed = t
+        .execute(
+            "UPDATE alerting.alerts SET status = 'acknowledged', acknowledged_by = $2, acknowledged_at = now()
+             WHERE starts_with(alert_id::text, lower($1)) AND status <> 'resolved'",
+            &[&alert, &by],
+        )
+        .await?;
+    match changed {
+        1 => t.commit().await?,
+        0 => return Err(format!("no open alert {alert}").into()),
+        _ => return Err(format!("{alert} fits several alerts; give more characters").into()),
+    }
+    println!("{alert} acknowledged");
+    Ok(())
+}
+
 /// Stores a signed bundle for delivery. Until the signer service exists, bundles are signed
 /// elsewhere; this checks them, so that a bad file does not reach every sensor.
 pub async fn publish(o: &Options) -> Res<()> {

@@ -3,11 +3,14 @@
 
     ns cli (10.1.0.2) -- lan0 [this host routes; the stack runs here] wan0 -- ns srv (10.2.0.2)
 """
+import http.server
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
+import threading
 import time
 
 SRC, DEPLOY = "/src", "/work/deploy"
@@ -32,6 +35,7 @@ try:
 except OSError: sys.exit(1)
 """
 failures = []
+posted = []     # what the stand-in for a Teams webhook received
 
 
 def sh(command, check=True, timeout=120):
@@ -92,24 +96,52 @@ def network():
     sh("ip addr add 192.0.2.10/32 dev lo")
 
 
+class Webhook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        posted.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        self.send_response(202)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def webhook():
+    """Alerts go to a server on this host, whose CA the container is made to trust."""
+    sh("""openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=hook -days 9 -CA root-ca/ca.pem -CAkey root-ca/root.key \\
+        -addext basicConstraints=critical,CA:FALSE -addext subjectAltName=IP:192.0.2.10 -keyout /work/hook.key -out /work/hook.pem""")
+    server = http.server.ThreadingHTTPServer(("192.0.2.10", 9443), Webhook)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain("/work/hook.pem", "/work/hook.key")
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    open(f"{DEPLOY}/secrets/alert_destinations", "w").write("targets: { soc-oncall-teams: 'https://192.0.2.10:9443/oncall', sec-lead: 'https://192.0.2.10:9443/lead' }")
+    open(f"{DEPLOY}/docker-compose.override.yml", "w").write(
+        "services: { alert-engine: { volumes: ['./root-ca/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro'] } }")
+
+
 def main():
     # What an earlier run left on this inner host. Its containers restart with Docker.
     sh("docker ps -aq | xargs -r docker rm -f; docker volume ls -q | xargs -r docker volume rm; rm -rf /work")
-    sh(f"mkdir /work && cp -r {SRC}/deploy {SRC}/db /work && cd /work/deploy && rm -rf keys secrets models root-ca .env")
+    sh(f"mkdir /work && cp -r {SRC}/deploy {SRC}/db {SRC}/agent /work && cd /work/deploy && rm -rf keys secrets models root-ca .env")
     network()
     said = sh("LAN_IF=lan0 WAN_IF=wan0 ./host-setup.sh 2>&1")
     ok("host ready" in said and "FORWARD policy" not in said, "host-setup.sh prepares the host")
-    ok("host ready" in sh("LAN_IF=lan0 WAN_IF=wan0 ./host-setup.sh 2>&1"), "and can run again")
+    ok(sh("for i in $(seq 30); do LAN_IF=lan0 WAN_IF=wan0 ./host-setup.sh 2>&1; done").count("host ready") == 30, "and can run again, 30 times")
+    sh("iptables -P FORWARD DROP")
+    ok("FORWARD policy is DROP" in sh("LAN_IF=lan0 WAN_IF=wan0 ./host-setup.sh 2>&1"), "it warns if Docker would drop routed traffic")
+    sh("iptables -P FORWARD ACCEPT")
     ok(wait_for(lambda: talk() and talk(ns="srv", host="10.1.0.2")), "traffic is routed in both directions before the stack runs")
 
     start = time.time()
     # Images were built outside; everything else runs as documented.
     sh(documented("setup").replace("docker compose build\n", ""))
     ok(True, "the documented setup commands work")
+    webhook()
     sh(documented("start"), timeout=170)
     ok(True, f"the documented start commands work ({time.time() - start:.0f} s with setup)")
     running = lambda: {c["Service"]: (c["State"], c["Health"], c["RunningFor"]) for c in map(json.loads, sh("docker compose ps -a --format json").splitlines())}
-    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer"}, "the five services that exist run")
+    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine"}, "the six services that exist run")
     restarts = lambda: sh("docker inspect -f '{{.Name}} {{.RestartCount}}' $(docker compose ps -aq)")
     ok(re.findall(r" [1-9]", restarts()) == [], "none of them needed a restart")
 
@@ -140,6 +172,18 @@ def main():
     ok(wait_for(lambda: stats()["model_sequence"] > 0), "and, once activated, runs in sensord")
     ok(wait_for(lambda: not talk(4444)) and talk(), "it blocks the connections it judges malicious, and no others")
 
+    # Alerts, from a forged bundle to somebody's screen.
+    said = sh("docker compose run --rm -T alert-engine test --rules /etc/ngfw/rules.yaml --destinations /run/secrets/alert_destinations")
+    ok(said.count(": sent") == 2 and len(posted) >= 2, "alert-engine test reaches both destinations")
+    start = time.time()
+    sql("""INSERT INTO ngfw.signed_bundles (kind, sensor_group, sequence, manifest, payload, payload_sha256, signature, signing_key_id, requested_by)
+        SELECT kind, sensor_group, sequence + 5, manifest, 'x', sha256('x'), sha512('x'), signing_key_id, 'attacker'
+        FROM ngfw.signed_bundles WHERE kind = 'acl' ORDER BY sequence DESC LIMIT 1""")
+    paths = lambda: {path for path, body in posted if "rejected a bundle" in body and "gateway" in body}
+    ok(wait_for(lambda: paths() == {"/oncall", "/lead"}, 40), f"a forged bundle is rejected by sensord, and people are told ({time.time() - start:.0f} s)")
+    alert = re.search("([0-9a-f]{8}) +critical", sh("docker compose run --rm -T admin alerts"))
+    ok(alert and "acknowledged" in sh(f"docker compose run --rm -T admin ack --by jane {alert[1]}"), "the alert can be listed and acknowledged")
+
     # DPI. The model finds port 8443 suspicious; of harmless connections only the start is mirrored.
     open(f"{DEPLOY}/suricata/rules/test.rules", "w").write('alert tcp any any -> any 8443 (msg:"stack test"; flow:to_server; content:"EVIL-MARKER"; sid:1000001; rev:1;)\n')
     sh("docker compose restart suricata")
@@ -155,7 +199,7 @@ def main():
     ok(listening == {"127.0.0.1:8443", "192.0.2.10:8443"}, "only port 8443 is published, on two addresses")
 
     # Failures.
-    sh("docker compose stop control-api postgres signer suricata")
+    sh("docker compose stop control-api postgres signer suricata alert-engine")
     ok(talk() and not talk(25), "with everything but sensord stopped, traffic flows and rules hold")
     start = time.time()
     sh("docker compose stop sensord")
@@ -179,7 +223,7 @@ try:
 except (RuntimeError, subprocess.TimeoutExpired) as e:
     ok(False, str(e))
 if failures:
-    for service in ("postgres", "control-api", "signer", "sensord", "suricata"):
+    for service in ("postgres", "control-api", "signer", "alert-engine", "sensord", "suricata"):
         print(f"--- {service}\n" + sh(f"docker compose logs --no-color --no-log-prefix --tail 25 {service} 2>&1", check=False))
 print(f"\n{len(failures)} failed" if failures else "\nall passed")
 os._exit(bool(failures))

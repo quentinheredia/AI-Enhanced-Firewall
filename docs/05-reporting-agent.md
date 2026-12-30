@@ -2,6 +2,8 @@
 
 Files: [system prompt](../agent/system_prompt.md) · [rules.yaml](../agent/rules.yaml) · [LLM output schema](../agent/llm_output.schema.json) · [notification schema](../agent/notification.schema.json) · [example](../agent/example_notification.json) · [alerting.sql](../db/alerting.sql)
 
+**Status:** `alert-engine` is built ([how to run it](../controlplane/README.md#alerts)) and writes all messages from the template. Sections 3 and 4, the summarizer, are still a design. So are the parts marked "planned" below.
+
 ## 1. Two processes, one boundary
 
 ```text
@@ -48,8 +50,8 @@ Restrict the `egress` network with a host firewall rule or proxy to the LLM API,
 1. **Evaluate** every 15 s. `alerting.seen_evidence` ensures that each row counts once.
 2. **Deduplicate** with `alerting.raise_alert()`. A repeat updates the counter without a message, unless severity rose or the re-notify window passed.
 3. **Route** by severity and role.
-4. **Critical alerts are sent immediately** with template text (`phase: initial`). The LLM summary follows as a second message (`phase: enrichment`). An LLM outage therefore never delays a critical page.
-5. **Other alerts** wait up to 30 s for the summary, then fall back to the template.
+4. **Critical alerts are sent immediately** with template text (`phase: initial`). Planned: the LLM summary follows as a second message (`phase: enrichment`). An LLM outage therefore never delays a critical page.
+5. Planned: **other alerts** wait up to 30 s for the summary, then fall back to the template.
 6. **Enqueue** with `alerting.enqueue()`, which applies the rate limit and idempotency key in one transaction.
 7. **Send** from the outbox with retries.
 8. **Escalate** to the Team Lead if a critical alert is unacknowledged for 15 minutes (high: 60 minutes).
@@ -61,7 +63,7 @@ Restrict the `egress` network with a host firewall rule or proxy to the LLM API,
 | Critical | Slack + email, now | Teams, now; Teams + email again if unacknowledged for 15 min | 20, separate budget |
 | High | Slack | Teams after 60 min unacknowledged | 10, shared |
 | Medium | Slack | None | 10, shared |
-| Low | Daily digest | Daily digest if assigned | 1 per day |
+| All, in summary | Daily digest | Daily digest | 1 per day |
 | Model governance (`MOD-*`) | None | Per `role_overrides` | Same limits |
 
 Over the limit, messages are stored as `suppressed` and listed in the digest. Nothing disappears silently.
@@ -75,7 +77,7 @@ The unique constraint guarantees one **outbox row** per intended message. Delive
 | Channel | Mitigation |
 |---|---|
 | Email | Deterministic `Message-ID: <key@your-domain>`; many mail systems collapse duplicates, but not all |
-| Slack | Put the key in message `metadata`; after an ambiguous timeout, search recent channel history for it before retrying |
+| Slack | The key is in the message `metadata` and its first 8 characters in the text. Planned: after a timeout, search the channel history for it before retrying |
 | Teams | Workflow webhooks offer no lookup; show the first 8 characters of the key so that people can spot a duplicate |
 
 ## 3. What the LLM receives
@@ -159,10 +161,10 @@ Residual risk: a crafted value could still mislead the *wording*. The severity, 
 ### Template fallback
 
 ```text
-headline: {rule.name}: {src} -> {dst}
+headline: {rule.name}: {dedup_by values, sensors by name}
 summary:  Rule {rule.id} matched {occurrences} time(s) between {first_seen} and {last_seen}.
-          Tier 1: {tier1_verdict} ({tier1_confidence}). Payload inspection: {dpi_status}. Enforcement: {enforced}.
-checks:   Open the alert in the dashboard and review the evidence.
+facts:    the columns of the newest matching row
+checks:   {rule.check}
 ```
 
 ## 5. Payload and channel rendering
@@ -244,12 +246,12 @@ Subject: [CRITICAL] 192.168.10.24 contacts an address flagged by payload inspect
 Message-ID: <5f0c1e0f6d3b7f8f4f2c7a4c0f0e8c1b2a39485766554433221100ffeeddccbb@your-domain>
 References: <7d9f1c52-0a53-4b0e-9d5e-2f1b8f6f4a10@your-domain>
 Auto-Submitted: auto-generated
-Content-Type: multipart/alternative
+Content-Type: text/plain; charset=utf-8
 ```
 
-The `References` header uses the alert ID, so all messages about an alert form one thread. Strip CR and LF from any value used in a header. The HTML part escapes all text and loads no remote content.
+The `References` header uses the alert ID, so all messages about an alert form one thread. CR and LF are stripped from any value used in a header. There is no HTML part, so captured text cannot become markup.
 
-### Differences by role
+### Differences by role (planned; today both roles get the same message)
 
 | | Security Engineer | Team Lead |
 |---|---|---|
@@ -261,7 +263,7 @@ This is a renderer choice. The stored payload is the same, so both roles always 
 
 ## 6. Acknowledgement
 
-Recipients acknowledge in the dashboard, which needs a login. Buttons in messages are only links. This keeps the messaging channels out of the control path: a stolen Slack token can read alerts but cannot acknowledge or change anything.
+Recipients acknowledge with `control-api ack`, later also in the dashboard, which needs a login. Buttons in messages are only links. This keeps the messaging channels out of the control path: a stolen Slack token can read alerts but cannot acknowledge or change anything.
 
 ## 7. Acceptance tests
 

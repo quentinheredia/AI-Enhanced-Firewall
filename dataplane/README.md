@@ -72,7 +72,7 @@ With `--control-url`, `sensord` fetches bundles over mutual TLS 1.3. `--tls` (de
 | Request | Answer |
 |---|---|
 | `GET /v1/bundles?acl_after=N&model_after=M&wait=50[&refused=sha256,...]` | 200 with one bundle newer than N or M, or 204 after at most `wait` seconds. Skip the hashes in `refused` |
-| `POST /v1/events`, a JSON array | 2xx. Entries have `sensor_event_id`, `kind` (`bundle_applied` or `bundle_rejected`), `occurred_at_unix` and `detail`. IDs may repeat after a lost answer |
+| `POST /v1/events`, a JSON array | 2xx. Entries have `sensor_event_id`, `kind` (`bundle_applied`, `bundle_rejected` or `breaker_open`), `occurred_at_unix` and `detail`. IDs may repeat after a lost answer |
 | `POST /v1/enroll`, without a client certificate | 200 with a certificate chain (PEM). The request is defined in [enroll.rs](crates/fw-bundle/src/enroll.rs) |
 | `POST /v1/renew` | The same, for a sensor that has a certificate |
 

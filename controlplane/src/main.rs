@@ -15,10 +15,12 @@ const USAGE: &str = "usage:
   control-api serve --cert PEM --key PEM --client-ca PEM [--listen ADDR:PORT]
   control-api register --name NAME --arch ARCH --backend ebpf|nftables [--group NAME] SENSOR.pem
   control-api token --name NAME --arch ARCH --backend ebpf|nftables --by PERSON [--group NAME]
+  control-api alerts
+  control-api ack --by PERSON ALERT
   control-api publish --keys DIR --by PERSON FILE.bundle
 
 DATABASE_URL says where PostgreSQL is; DATABASE_PASSWORD_FILE may hold the password.
-Roles: ngfw_gateway for serve, ngfw_api for register and token, ngfw_signer for publish.";
+Roles: ngfw_gateway for serve, ngfw_api for register, token, alerts and ack, ngfw_signer for publish.";
 
 async fn run() -> Res<()> {
     let mut args = std::env::args().skip(1);
@@ -33,6 +35,8 @@ async fn run() -> Res<()> {
             )?)
             .await
         }
+        "alerts" => admin::alerts().await,
+        "ack" => admin::acknowledge(&Options::parse(args, &["by"])?).await,
         "publish" => admin::publish(&Options::parse(args, &["keys", "by"])?).await,
         _ => Err(USAGE.into()),
     }

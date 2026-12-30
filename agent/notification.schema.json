@@ -5,16 +5,17 @@
   "description": "Channel-neutral payload stored in alerting.outbox. Channel renderers are pure functions of this object.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "idempotency_key", "phase", "created_at", "alert", "route", "content", "evidence", "links"],
+  "required": ["schema_version", "idempotency_key", "phase", "seq", "created_at", "alert", "route", "content", "facts", "evidence", "links"],
   "properties": {
     "schema_version": { "const": 1 },
     "idempotency_key": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "phase": { "enum": ["initial", "enrichment", "escalation", "digest", "resolved"] },
+    "seq": { "type": "integer", "description": "Counts the notifications of an alert; for a digest, its date as YYYYMMDD" },
     "created_at": { "type": "string", "format": "date-time" },
     "alert": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": false,
-      "description": "Written by the rule engine only.",
+      "description": "Written by the rule engine only. Null for a digest.",
       "required": ["alert_id", "rule_id", "severity", "dedup_key", "first_seen", "last_seen", "occurrences", "sensor_group"],
       "properties": {
         "alert_id": { "$ref": "#/$defs/uuid" },
@@ -65,8 +66,17 @@
         "injection_suspected": { "type": "boolean" }
       }
     },
+    "facts": {
+      "type": "array", "maxItems": 50,
+      "description": "Columns of the newest matching row, cleaned of control characters. In a digest, one entry per alert.",
+      "items": {
+        "type": "array", "minItems": 2, "maxItems": 2,
+        "items": { "type": "string", "maxLength": 400 }
+      }
+    },
     "evidence": {
       "type": "array", "maxItems": 10,
+      "description": "Flows cited by an LLM summary. Empty while content.source is template.",
       "items": {
         "type": "object", "additionalProperties": false,
         "required": ["flow_ref", "event_id", "src", "dst", "protocol", "tier1_verdict", "tier1_confidence", "dpi_status", "enforced"],
@@ -87,8 +97,7 @@
     "links": {
       "type": "object", "additionalProperties": false,
       "description": "Built from the configured dashboard base URL and alert_id. Never taken from the LLM or from captured data.",
-      "required": ["dashboard"],
-      "properties": { "dashboard": { "type": "string", "pattern": "^https://" } }
+            "properties": { "dashboard": { "type": "string", "pattern": "^https://" } }
     }
   },
   "$defs": {

@@ -1,5 +1,5 @@
 # Build from the repository root: docker build -f controlplane/Dockerfile --target control-api .
-# The other target is signer.
+# The other targets are signer and alert-engine.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY dataplane/Cargo.toml dataplane/
@@ -10,6 +10,11 @@ RUN cd controlplane && cargo build --release --locked
 FROM debian:trixie-slim AS signer
 COPY --from=build /src/controlplane/target/release/signer /usr/local/bin/
 ENTRYPOINT ["signer"]
+
+FROM debian:trixie-slim AS alert-engine
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/controlplane/target/release/alert-engine /usr/local/bin/
+ENTRYPOINT ["alert-engine"]
 
 FROM debian:trixie-slim AS control-api
 COPY --from=build /src/controlplane/target/release/control-api /usr/local/bin/

@@ -114,9 +114,10 @@ services:
       - ../db/model_harness.sql:/docker-entrypoint-initdb.d/003_model_harness.sql:ro
       - ../db/signing.sql:/docker-entrypoint-initdb.d/004_signing.sql:ro
       - ../db/enrolment.sql:/docker-entrypoint-initdb.d/005_enrolment.sql:ro
-      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/006_passwords.sh:ro
+      - ../db/alert_engine.sql:/docker-entrypoint-initdb.d/006_alert_engine.sql:ro
+      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/007_passwords.sh:ro
     networks: [backplane]
-    secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password]
+    secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password, alert_db_password]
     healthcheck:
       # Over TCP, because while the database is being created it answers on the socket only
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d ngfw"]
@@ -197,12 +198,15 @@ services:
   # ------------------------------------------------- REPORTING AGENT (Pass 2)
   alert-engine:
     <<: *hardened
-    profiles: [planned]
     image: ngfw/alert-engine:${NGFW_VERSION:-dev}
-    networks: [backplane, llm, egress]
-    environment: { SUMMARIZER_URL: "http://summarizer:8090", SUMMARIZER_TIMEOUT: 30s }
+    build: { context: .., dockerfile: controlplane/Dockerfile, target: alert-engine }
+    command: [run, --rules, /etc/ngfw/rules.yaml, --destinations, /run/secrets/alert_destinations]
+    environment:
+      DATABASE_URL: postgresql://ngfw_alert@postgres/ngfw
+      DATABASE_PASSWORD_FILE: /run/secrets/alert_db_password
+    networks: [backplane, egress]
     volumes: ["../agent/rules.yaml:/etc/ngfw/rules.yaml:ro"]
-    secrets: [alert_db_password, slack_bot_token, teams_workflow_url, smtp_password]
+    secrets: [alert_db_password, alert_destinations]
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -238,11 +242,9 @@ secrets:
   dpi_db_password: { file: ./secrets/dpi_db_password }
   ml_db_password: { file: ./secrets/ml_db_password }
   signer_db_password: { file: ./secrets/signer_db_password }
+  alert_destinations: { file: ./secrets/alert_destinations }
   alert_db_password: { file: ./secrets/alert_db_password }
   api_tls_key: { file: ./secrets/api_tls_key }
   issuing_ca_key: { file: ./secrets/issuing_ca_key }
   bundle_signing_key: { file: ./secrets/bundle_signing_key }
-  slack_bot_token: { file: ./secrets/slack_bot_token }
-  teams_workflow_url: { file: ./secrets/teams_workflow_url }
-  smtp_password: { file: ./secrets/smtp_password }
   llm_api_key: { file: ./secrets/llm_api_key }

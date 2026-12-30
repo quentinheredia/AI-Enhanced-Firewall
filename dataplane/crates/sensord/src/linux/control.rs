@@ -102,11 +102,11 @@ impl Control {
     pub fn tick(&mut self) {
         self.shared.slots.reap();
         if self.shared.breaker_opened.swap(false, Relaxed) {
-            log(
-                "critical",
-                "breaker_open",
-                "model bypassed; baseline policy is in force",
-            );
+            let message = "model bypassed; baseline policy is in force";
+            log("critical", "breaker_open", message);
+            if let Some((_, shared)) = &self.delivery {
+                shared.report("breaker_open", message);
+            }
         }
         if realtime::take_demotion() {
             log("critical", "decision_thread_stuck", "it used the CPU for 0.3 s without a pause and lost real-time priority until restart");

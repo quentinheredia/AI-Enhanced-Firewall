@@ -1,7 +1,7 @@
 //! The sensor API: HTTP/1.1 over mutual TLS 1.3.
 
 use crate::db::{Db, Event};
-use control_api::{config, describe, log, sensor_id, Error, Options, Res};
+use control_api::{config, crypto_provider, describe, log, sensor_id, Error, Options, Res};
 use fw_bundle::enroll::{self, Proof};
 use fw_bundle::{sha256, unhex};
 use http_body_util::{BodyExt, Full, Limited};
@@ -18,7 +18,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tokio_postgres::error::SqlState;
-use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{version::TLS13, RootCertStore, ServerConfig};
@@ -124,13 +123,6 @@ pub async fn serve(o: &Options) -> Res<()> {
 }
 
 type Stream = tokio_rustls::server::TlsStream<TcpStream>;
-
-/// ring is deprecated in rustls because it has no post-quantum key exchange. Sensors use it
-/// too, for its size; see dataplane/README.md.
-#[allow(deprecated)]
-fn crypto_provider() -> CryptoProvider {
-    ring::default_provider()
-}
 
 fn tls_config(cert: &str, key: &str, client_ca: &str) -> Res<Arc<ServerConfig>> {
     let certificates = |file: &str| -> Res<Vec<CertificateDer<'static>>> {
