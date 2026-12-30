@@ -5,13 +5,13 @@
 | `signer` | Turns the `acls` table and activated models into signed bundles, and issues sensor certificates. The only holder of both keys; needs no network |
 | `alert-engine` | Evaluates [rules.yaml](../agent/rules.yaml) and tells people by mail, Slack and Teams |
 | `dpi-worker` | Reads what Suricata found and connects it with the flows that sensors report. Needs no network |
-| `control-api` | Delivers the bundles to sensors and stores the events and flows they report, over mutual TLS 1.3 |
+| `control-api` | Delivers the bundles to sensors and stores the events and flows they report, over mutual TLS 1.3. Takes alerts from Wazuh |
 
 `control-api serve` has no signing key and a database role that cannot write rules or models. Whoever takes it over can withhold bundles, but not change a sensor's policy.
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql` and `db/telemetry.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert` and `ngfw_dpi` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last four files that are missing.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql` and `db/wazuh.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert` and `ngfw_dpi` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last five files that are missing.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -31,7 +31,7 @@ signer run --key rel-2026-a.secret --key-id rel-2026-a --publishers publisher/ -
 control-api serve --cert server.pem --key server.key --client-ca ca.pem --listen 0.0.0.0:8443
 ```
 
-All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for `register`, `token`, `alerts` and `ack`, `ngfw_alert` for `alert-engine`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
+All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for `register`, `token`, `wazuh-token`, `alerts` and `ack`, `ngfw_alert` for `alert-engine`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
 
 6. **Enrol the sensors**, as described next.
 
@@ -131,9 +131,70 @@ control-api ack --by jane 7d9f1c52
 | `DET-001`: DPI found a threat that Tier 1 had not blocked | Suricata rules. No model |
 | `DET-003`: many blocked connections from one host | An active model. Connections refused by an ACL do not count |
 | `DET-004`: suspicious connection for over an hour | An active model |
-| `DET-002`: endpoint alert on a flow that Tier 1 called benign | An EDR or SIEM. **Cannot fire yet:** there is no endpoint that takes its alerts |
+| `DET-002`: endpoint alert on a flow that Tier 1 called benign | An active model, and [Wazuh](#wazuh) |
 
 `MOD-001` cannot fire either: it needs `ml-worker` and labels from people. `MOD-002` counts suspicious events that nobody has triaged; for that there is only SQL so far.
+
+## Wazuh
+
+`DET-002` needs alerts from a Wazuh 4 manager. Other products are not supported.
+
+1. On the control plane, make a token. It is valid until you replace it, by running this again, or revoke it:
+
+```bash
+control-api wazuh-token --name wazuh-1 --by jane
+```
+
+2. On the Wazuh manager, put the token into `/var/ossec/etc/ngfw-token` and the control plane's `ca.pem` into `/var/ossec/etc/ngfw-ca.pem`. Copy [custom-ngfw](../deploy/wazuh/custom-ngfw) to `/var/ossec/integrations/`, then:
+
+```bash
+cd /var/ossec && chown root:wazuh etc/ngfw-token etc/ngfw-ca.pem integrations/custom-ngfw && chmod 640 etc/ngfw-token etc/ngfw-ca.pem && chmod 750 integrations/custom-ngfw
+```
+
+3. Check the connection and the token:
+
+```bash
+/var/ossec/integrations/custom-ngfw test "" https://control.example:8443/v1/webhooks/wazuh
+```
+
+4. Add this to `/var/ossec/etc/ossec.conf` and restart the manager:
+
+```xml
+<integration>
+  <name>custom-ngfw</name>
+  <hook_url>https://control.example:8443/v1/webhooks/wazuh</hook_url>
+  <level>12</level>
+  <alert_format>json</alert_format>
+</integration>
+```
+
+**Few of Wazuh's own rules lead to `DET-002`.** An alert must be of level 12 or higher, and name both addresses, both ports and the protocol. Most network rules have a lower level, so raise those you trust with a rule of your own. This one is for Sysmon on Windows and your own list of bad addresses:
+
+```xml
+<group name="ngfw,">
+  <rule id="100200" level="12">
+    <if_group>sysmon_event3</if_group>
+    <list field="win.eventdata.destinationIp" lookup="address_match_key">etc/lists/bad-addresses</list>
+    <description>Connection to a known bad address $(win.eventdata.destinationIp)</description>
+  </rule>
+</group>
+```
+
+The list needs lines such as `203.0.113.7:`, and `<list>etc/lists/bad-addresses</list>` under `<ruleset>` in `ossec.conf`.
+
+| Alert | What happens |
+|---|---|
+| Level 12 or higher, addresses, ports and protocol fit a flow | The flow is labelled malicious; `DET-002` fires if Tier 1 had called it benign |
+| Lower level | Stored without a label. `--wazuh-level` changes the limit |
+| Only the addresses fit, as with failed logins | Stored for review (`match_quality = 'host_remote'` in `ngfw.edr_siem_correlations`); nobody is told |
+| No second address, as with most file and process alerts | Accepted, but not stored |
+
+* It understands the fields of Sysmon (event 3), Windows event 5156, Suricata, and Wazuh's own `srcip`, `srcport`, `dstip`, `dstport` and `protocol`.
+* **Wazuh and the sensor must see the same addresses.** Behind another NAT nothing matches. Clocks may differ by up to 5 minutes.
+* Sensors report harmless flows after about 10 s, so `DET-002` usually takes 15 to 40 s. An alert waits up to an hour for its flow.
+* **Guard the token:** whoever has it can raise false alarms and wrongly label flows, which later training would use. It cannot change rules or read anything. To revoke it: `UPDATE ngfw.wazuh_tokens SET revoked_at = now() WHERE name = '...'`.
+* Only the rule, the endpoint's name, the program and the connection are stored; the full log stays in Wazuh.
+* If control-api is unreachable, the script tries for about 20 to 45 s, then the alert is lost here and Wazuh notes an error in `ossec.log`. Other integrations wait meanwhile.
 
 ## Deep packet inspection
 
@@ -185,8 +246,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 * Old bundles are never deleted from `signed_bundles`.
 * Shadow bundles are never made or sent, because `sensord` cannot use them yet.
 * Each certificate has one live connection; a new one closes the old. Connections end after 12 hours so that certificate expiry takes effect.
-* Clients without a certificate can only enrol: at most 32 at a time, for at most 60 s each. A sensor can ask for 5 certificates per hour, a token for 20.
-* Limits: 256 handshakes at a time, 100 events per request, 600 events and 3 million flows per sensor and hour (kept in memory, so a restart resets it). Further events that hour are lost.
+* Clients without a certificate can only enrol or, with a token, deliver Wazuh alerts: at most 32 at a time, for at most 60 s each. A sensor can ask for 5 certificates per hour, a token for 20.
+* Limits: 256 handshakes at a time, 100 events per request, 600 events and 3 million flows per sensor and hour, 6,000 alerts per Wazuh token and hour (kept in memory, so a restart resets it). Whatever exceeds them is lost.
 * **Flows:** with a model, every connection gets a row in `flow_decisions`, about 300 bytes, kept for 7 days. `active_connections` holds the open ones.
 * While PostgreSQL is down, sensors get 503 and retry. Their enforcement is not affected.
 
@@ -200,4 +261,4 @@ cargo test && ./run-linux.sh
 
 ## Not built yet
 
-AI-written summaries for alerts, shadow and canary releases, webhooks for EDR and SIEM, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.
+AI-written summaries for alerts, shadow and canary releases, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.

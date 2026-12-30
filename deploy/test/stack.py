@@ -209,6 +209,20 @@ def main():
     ok(wait_for(lambda: told("Long-lived suspicious", "10.2.0.2"), 50), "DET-004: people hear of it")
     held.kill()
     ok(wait_for(lambda: sql("SELECT count(*) FROM ngfw.active_connections WHERE dst_port = 8443 AND ended_at IS NULL") == "0", 30), "its end is noticed")
+
+    # Wazuh's integration script, as its manager calls it, about a connection that is just being made.
+    sh("mkdir -p /work/ossec/integrations /work/ossec/etc && cp wazuh/custom-ngfw /work/ossec/integrations && cp root-ca/ca.pem /work/ossec/etc/ngfw-ca.pem")
+    sh("docker compose run --rm -T admin wazuh-token --name main --by jane > /work/ossec/etc/ngfw-token")
+    held = subprocess.Popen(["ip", "netns", "exec", "cli", "python3", "-c", "import socket, time\ns = socket.create_connection(('10.2.0.2', 8080))\nprint(s.getsockname()[1], flush=True)\nwhile 1: s.sendall(b'x' * 100); s.recv(4096); time.sleep(0.5)"], stdout=subprocess.PIPE, text=True)
+    now = time.gmtime()
+    json.dump({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000+0000", now), "id": "1798624805.1", "manager": {"name": "wz"}, "agent": {"id": "001", "name": "pc-1", "ip": "10.1.0.2"},
+               "rule": {"level": 12, "id": "100200", "description": "Connection to a known C2 server"},
+               "data": {"win": {"eventdata": {"sourceIp": "10.1.0.2", "sourcePort": held.stdout.readline().strip(), "destinationIp": "10.2.0.2", "destinationPort": "8080", "protocol": "tcp",
+                                              "utcTime": time.strftime("%Y-%m-%d %H:%M:%S.000", now)}}}}, open("/work/wazuh.json", "w"))
+    start = time.time()
+    sh("python3 /work/ossec/integrations/custom-ngfw /work/wazuh.json '' https://192.0.2.10:8443/v1/webhooks/wazuh")
+    ok(wait_for(lambda: told("Endpoint alert on a flow", "known C2", "pc-1"), 60), f"DET-002: people hear of what Wazuh saw and Tier 1 missed ({time.time() - start:.0f} s)")
+    held.kill()
     ok(stats()["telemetry"]["lost"] == 0, "no flow report was lost")
 
     # Isolation.

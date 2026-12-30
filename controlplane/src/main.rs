@@ -9,25 +9,33 @@ mod admin;
 mod db;
 mod flows;
 mod server;
+mod wazuh;
 
 use control_api::{describe, Options, Res};
 
 const USAGE: &str = "usage:
-  control-api serve --cert PEM --key PEM --client-ca PEM [--listen ADDR:PORT]
+  control-api serve --cert PEM --key PEM --client-ca PEM [--listen ADDR:PORT] [--wazuh-level N]
   control-api register --name NAME --arch ARCH --backend ebpf|nftables [--group NAME] SENSOR.pem
   control-api token --name NAME --arch ARCH --backend ebpf|nftables --by PERSON [--group NAME]
+  control-api wazuh-token --name MANAGER --by PERSON
   control-api alerts
   control-api ack --by PERSON ALERT
   control-api publish --keys DIR --by PERSON FILE.bundle
 
 DATABASE_URL says where PostgreSQL is; DATABASE_PASSWORD_FILE may hold the password.
-Roles: ngfw_gateway for serve, ngfw_api for register, token, alerts and ack, ngfw_signer for publish.";
+Roles: ngfw_gateway for serve, ngfw_api for register, token, wazuh-token, alerts and ack, ngfw_signer for publish.";
 
 async fn run() -> Res<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
     match command.as_str() {
-        "serve" => server::serve(&Options::parse(args, &["cert", "key", "client-ca", "listen"])?).await,
+        "serve" => {
+            server::serve(&Options::parse(
+                args,
+                &["cert", "key", "client-ca", "listen", "wazuh-level"],
+            )?)
+            .await
+        }
         "register" => admin::register(&Options::parse(args, &["name", "arch", "backend", "group"])?).await,
         "token" => {
             admin::token(&Options::parse(
@@ -36,6 +44,7 @@ async fn run() -> Res<()> {
             )?)
             .await
         }
+        "wazuh-token" => admin::wazuh_token(&Options::parse(args, &["name", "by"])?).await,
         "alerts" => admin::alerts().await,
         "ack" => admin::acknowledge(&Options::parse(args, &["by"])?).await,
         "publish" => admin::publish(&Options::parse(args, &["keys", "by"])?).await,

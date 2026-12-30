@@ -1,13 +1,13 @@
 //! The sensor API: HTTP/1.1 over mutual TLS 1.3.
 
 use crate::db::{Db, Event};
-use crate::flows;
+use crate::{flows, wazuh};
 use control_api::{config, crypto_provider, describe, log, sensor_id, Error, Options, Res};
 use fw_bundle::enroll::{self, Proof};
 use fw_bundle::{sha256, unhex};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{HeaderValue, CONNECTION, CONTENT_TYPE};
+use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONNECTION, CONTENT_TYPE};
 use hyper::{service::service_fn, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections that have not proved who they are yet. More of them wait in the kernel.
 const MAX_HANDSHAKES: usize = 256;
-/// Connections without a certificate, which can do nothing but enrol.
+/// Connections without a certificate: new sensors, and Wazuh.
 const MAX_STRANGERS: usize = 32;
 const STRANGER_TIME: Duration = Duration::from_secs(60);
 /// How long to wait for the signer.
@@ -43,6 +43,8 @@ const MAX_DETAIL: usize = 4096;
 /// Per sensor, so that one that was taken over cannot fill the database.
 const EVENTS_PER_HOUR: usize = 600;
 const FLOWS_PER_HOUR: usize = 3_000_000;
+/// Per token.
+const ALERTS_PER_HOUR: usize = 6000;
 /// Must match the CHECK on `ngfw.sensor_events`.
 const EVENT_KINDS: [&str; 7] = [
     "bundle_rejected",
@@ -62,6 +64,9 @@ struct App {
     /// Start of the current hour, and how many events or flows each sensor sent in it.
     quota: Mutex<Quota>,
     flow_quota: Mutex<Quota>,
+    alert_quota: Mutex<Quota>,
+    /// From this level on, an alert from Wazuh counts as a confirmed attack.
+    wazuh_level: u64,
 }
 type Quota = (Instant, HashMap<Uuid, usize>);
 
@@ -79,11 +84,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub async fn serve(o: &Options) -> Res<()> {
     let tls = TlsAcceptor::from(tls_config(o.get("cert")?, o.get("key")?, o.get("client-ca")?)?);
+    let level = o.get_or("wazuh-level", "12").parse().ok();
+    let level = level
+        .filter(|l| (1..=16).contains(l))
+        .ok_or("--wazuh-level must be 1 to 16")?;
     let app = Arc::new(App {
         db: Db::new(config()?),
         live: Mutex::default(),
         quota: Mutex::new((Instant::now(), HashMap::new())),
         flow_quota: Mutex::new((Instant::now(), HashMap::new())),
+        alert_quota: Mutex::new((Instant::now(), HashMap::new())),
+        wazuh_level: level,
     });
     let listener = TcpListener::bind(o.get_or("listen", "0.0.0.0:8443")).await?;
     log("info", "listening", &listener.local_addr()?.to_string());
@@ -91,6 +102,8 @@ pub async fn serve(o: &Options) -> Res<()> {
     tokio::spawn(async move { watcher.db.watch_bundles().await });
     let keeper = app.clone();
     tokio::spawn(async move { keeper.db.maintain().await });
+    let matcher = app.clone();
+    tokio::spawn(async move { matcher.db.rematch().await });
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
@@ -246,6 +259,10 @@ async fn answer(app: &App, peer: Option<Peer>, request: Request<Incoming>) -> Re
     let path = request.uri().path().to_owned();
     let result = match (request.method(), &*path, peer) {
         (&Method::POST, "/v1/enroll", _) => certificate(app, None, request.into_body()).await,
+        (&Method::GET | &Method::POST, "/v1/webhooks/wazuh", _) => {
+            let (head, body) = request.into_parts();
+            wazuh_alert(app, &head.headers, (head.method == Method::POST).then_some(body)).await
+        }
         (_, _, None) => Err(Refusal(
             StatusCode::UNAUTHORIZED,
             "a client certificate is needed".into(),
@@ -471,6 +488,40 @@ async fn telemetry(app: &App, peer: Peer, body: Incoming) -> Result<Option<Bytes
     let flows = serde_json::to_value(&flows).map_err(|e| bad(&e.to_string()))?;
     app.db.add_flows(peer.sensor, &flows).await?;
     Ok(None)
+}
+
+/// Wazuh has no certificate, but a token. GET only checks it.
+async fn wazuh_alert(
+    app: &App,
+    headers: &HeaderMap,
+    body: Option<Incoming>,
+) -> Result<Option<Bytes>, Refusal> {
+    let refused = || Refusal(StatusCode::UNAUTHORIZED, "a valid token is needed".into());
+    let token = headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok());
+    let token = token.and_then(|t| unhex::<32>(t.strip_prefix("Bearer ")?));
+    let token = sha256(&token.ok_or_else(refused)?);
+    let sender = app.db.wazuh_sender(&token).await?.ok_or_else(refused)?;
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let body = read_body(body).await?;
+    let alert = wazuh::parse(&body, app.wazuh_level).map_err(|e| {
+        log("warn", "wazuh_alert_refused", &e);
+        bad(&e)
+    })?;
+    let Some(alert) = alert else {
+        return Ok(None);
+    };
+    if !within_quota(&mut lock(&app.alert_quota), sender, 1, ALERTS_PER_HOUR) {
+        log("warn", "too_many_alerts", &sender.to_string());
+        return Err(Refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many alerts this hour".into(),
+        ));
+    }
+    let alert = serde_json::to_value(&alert).map_err(|e| bad(&e.to_string()))?;
+    let stored = app.db.add_alert(&token, &alert).await?;
+    stored.map(|_| None).ok_or_else(refused)
 }
 
 fn within_quota((start, used): &mut Quota, sensor: Uuid, n: usize, limit: usize) -> bool {

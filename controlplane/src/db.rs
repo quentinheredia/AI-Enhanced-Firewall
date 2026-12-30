@@ -223,6 +223,42 @@ impl Db {
         }
     }
 
+    /// The ID of a Wazuh token, given its hash.
+    pub async fn wazuh_sender(&self, token: &[u8; 32]) -> Res<Option<Uuid>> {
+        let client = self.client().await?;
+        let row = client
+            .query_one("SELECT wazuh_sender($1)", &[&&token[..]])
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Whether the alert is new. `None` if the token is not valid any more.
+    pub async fn add_alert(&self, token: &[u8; 32], alert: &Value) -> Res<Option<bool>> {
+        let client = self.client().await?;
+        let row = client
+            .query_one("SELECT receive_wazuh_alert($1, $2)", &[&&token[..], alert])
+            .await?;
+        Ok(row.get(0))
+    }
+
+    /// Looks again for the flows of alerts that came first. Runs for ever.
+    pub async fn rematch(&self) {
+        loop {
+            let done = async {
+                let client = self.client().await?;
+                Res::Ok(client.execute("SELECT rematch_correlations()", &[]).await?)
+            };
+            let pause = match done.await {
+                Ok(_) => 10,
+                Err(e) => {
+                    log("warn", "rematch_failed", &describe(&*e));
+                    60
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
+    }
+
     /// Stores reports. Those already stored are skipped, so a sensor may send them twice.
     pub async fn add_events(&self, sensor: Uuid, events: Vec<Event>) -> Res<()> {
         let ids: Vec<_> = events.iter().map(|e| e.id).collect();

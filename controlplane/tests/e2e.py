@@ -69,7 +69,7 @@ def database():
     sh(f"mkdir -p {WORK}/pg {WORK}/sock && chown postgres {WORK}/pg {WORK}/sock")
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
-    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry"))
+    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh"))
     tests = " ".join(f"-f {REPO}/db/test_{f}.sql" for f in ("schema", "alerting", "model_harness"))
     psql = f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres"
     sh(f"{psql} -d postgres -c 'CREATE DATABASE ngfw' -c 'CREATE DATABASE scratch'")
@@ -290,6 +290,81 @@ def flows():
     ok([send(p, {**flow, k: v}) for k, v in (("score", 70000), ("src_ip", "::1"), ("verdict", "x"), ("age_s", -1))] == [400] * 4 and send(p, *[flow] * 501) == 400, "impossible reports: 400")
     ok(send(Peer("unregistered"), flow) == 403 and send(Peer(None), flow) == 401, "strangers cannot report")
     ok(sql("SELECT count(*) FROM pg_inherits WHERE inhparent = 'ngfw.flow_decisions'::regclass") >= "4", "partitions exist for the days ahead")
+
+
+def wazuh():
+    """The integration script as a Wazuh manager would call it, and the endpoint by hand."""
+    worked, said = tool("wazuh-token", "--name", "main", "--by", "jane")
+    token = said.split()[0]
+    ok(worked and len(token) == 64 and token not in sql("SELECT wazuh_tokens::text FROM ngfw.wazuh_tokens"), "a token for Wazuh is made, and only its hash is stored")
+    home = f"{WORK}/ossec"
+    sh(f"mkdir -p {home}/integrations {home}/etc && cp {REPO}/deploy/wazuh/custom-ngfw {home}/integrations && cp {WORK}/tls/ca.pem {home}/etc/ngfw-ca.pem")
+    open(f"{home}/etc/ngfw-token", "w").write(token + "\n")
+    url = "https://127.0.0.1:8443/v1/webhooks/wazuh"
+
+    def script(file, url=url):
+        # Wazuh passes an empty API key, and its redirection as plain arguments.
+        p = subprocess.run(["python3", f"{home}/integrations/custom-ngfw", file, "", url, "", "", "10", "3", ">", "/dev/null", "2>&1"], capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+    def alert(number, port, level=12, **more):
+        return {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000+0000", time.gmtime()), "id": f"1798624805.{number}", "manager": {"name": "wz"}, "agent": {"id": "001", "name": "pc-1", "ip": "10.1.0.2"},
+                "rule": {"level": level, "id": "100200", "description": "Connection to a known C2 server", "mitre": {"id": ["T1071"]}}, "full_log": "secret command line",
+                "data": {"win": {"eventdata": {"sourceIp": "10.1.0.2", "sourcePort": str(port), "destinationIp": "10.2.0.2", "destinationPort": "443", "protocol": "tcp",
+                                               "utcTime": time.strftime("%Y-%m-%d %H:%M:%S.000", time.gmtime())}}}, **more}
+
+    def deliver(a):
+        open(f"{WORK}/alert.json", "w").write(a if isinstance(a, str) else json.dumps(a))
+        return script(f"{WORK}/alert.json")
+
+    ok(script("test") == (0, "ok\n"), "custom-ngfw test confirms connection and token")
+    ok(deliver(alert(1, 6001))[0] == 0 and deliver(alert(1, 6001))[0] == 0, "an alert is accepted, also twice")
+    get = lambda columns: sql(f"SELECT {columns} FROM ngfw.edr_siem_correlations")
+    ok(get("host_ip, host_port, remote_ip, remote_port, protocol, disposition, severity, mitre_techniques, match_quality")
+       == "10.1.0.2|6001|10.2.0.2|443|6|true_positive|80|{T1071}|none", "stored once, with its connection")
+    ok("secret" not in get("edr_siem_correlations::text"), "without the full log")
+    ok(deliver({**alert(2, 1), "data": {}})[0] == 0 and get("count(*)") == "1", "an alert without a connection is accepted but not stored")
+
+    # The sensor reports the harmless flow later than Wazuh. It needs a model to have an opinion.
+    model = sql("SELECT encode(artifact_sha256, 'hex') FROM ngfw.model_versions WHERE sensor_group = 'default' LIMIT 1")
+    flow = {"uid": str(uuid.uuid4()), "direction": "outbound", "protocol": 6, "src_ip": "10.1.0.2", "src_port": 6001, "dst_ip": "10.2.0.2", "dst_port": 443, "verdict": "benign", "score": 9,
+            "latency_us": 90, "model": model, "ended": False, "bytes_out": 1, "bytes_in": 1, "packets_out": 1, "packets_in": 1, "age_s": 3, "idle_s": 0}
+    ok(Peer("probe").ask("POST", "/v1/telemetry", json.dumps([flow]))[0] == 204 and get("match_quality") == "none", "its flow is reported later")
+    ok(wait_for(lambda: get("match_quality") == "five_tuple", 25), "control-api then finds it")
+    ok(sql("SELECT tier1_verdict, endpoint, endpoint_rule FROM agent.v_correlations") == "benign|pc-1|Connection to a known C2 server (rule 100200, level 12)", "and the alert rules see both")
+    sql("DELETE FROM ngfw.flow_labels; DELETE FROM ngfw.flow_decisions")
+
+    # Refusals.
+    def ask(secret, body=None, method="POST"):
+        p = Peer(None)
+        p.http.request(method, "/v1/webhooks/wazuh", body, {"Authorization": secret} if secret else {})
+        return p.http.getresponse().status
+    body = json.dumps(alert(3, 6002))
+    ok([ask(s, body) for s in (None, "Bearer", "Bearer " + "0" * 64, token, f"Bearer {token[:-1]}")] == [401] * 5, "no token or a wrong one: 401")
+    good = f"Bearer {token}"
+    ok([ask(good, b) for b in ("{}", "[", '{"rule":{"level":"x"}}', json.dumps({**alert(4, 1), "timestamp": "now", "data": {"srcip": "10.2.0.2"}}), json.dumps({**alert(4, 1), "timestamp": "9", "data": {"srcip": "10.2.0.2"}}), " " * 300_000)] == [400] * 6, "malformed alerts: 400")
+    ok(deliver({**alert(5, 6003), "agent": {"name": "nul \0", "ip": "10.1.0.2"}})[0] == 0, "odd characters do not lose an alert")
+    ok(Peer("probe").ask("POST", "/v1/webhooks/wazuh", body)[0] == 401, "a sensor's certificate is no token")
+    code, said = deliver("alertdate='x'")
+    ok(code == 1 and "alert_format" in said, "the script explains the wrong alert_format")
+    ok("https" in script(f"{WORK}/alert.json", "http://127.0.0.1/")[1], "and never sends the token without TLS")
+    sh(f"cp {WORK}/tls/other-ca.pem {home}/etc/ngfw-ca.pem")
+    ok("CERTIFICATE_VERIFY_FAILED" in script("test")[1], "or to a server that it cannot verify")
+    sh(f"cp {WORK}/tls/ca.pem {home}/etc/ngfw-ca.pem")
+    # An outage: refused at first, then up again.
+    global api
+    api.terminate()
+    api.wait()
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        late = pool.submit(deliver, alert(6, 6004))
+        time.sleep(1.5)
+        api = serve()
+        ok(late.result()[0] == 0 and get("count(*)") == "3", "the script tries again while control-api restarts")
+    ok(tool("wazuh-token", "--name", "main", "--by", "jane")[0] and "401" in script("test")[1], "a new token replaces the old one")
+    sql("DELETE FROM ngfw.edr_siem_correlations")
+    ok("permission denied" in fails("SET ROLE ngfw_gateway; SELECT * FROM ngfw.wazuh_tokens") and "permission denied" in fails("SET ROLE ngfw_gateway; INSERT INTO ngfw.flow_labels DEFAULT VALUES")
+       and "permission denied" in fails("SET ROLE ngfw_api; SELECT token_sha256 FROM ngfw.wazuh_tokens"), "control-api's role can neither read tokens nor write labels")
+    ok(token not in open(f"{WORK}/api.log").read(), "the token is not in the log")
 
 
 def crowd():
@@ -624,7 +699,8 @@ def enrolment():
     aged = f"{WORK}/aged-tls"
     sh(f"mkdir {aged} && cp {WORK}/tls/ca.pem {aged} && cp {WORK}/tls/aged.pem {aged}/sensor.pem && cp {WORK}/tls/aged.key {aged}/sensor.key")
     s, stats = sensord("--keys", f"{WORK}/signing", "--group", "signed", "--tls", aged)
-    days = lambda: round((stats()["control_plane"]["certificate_expires_unix"] - time.time()) / 86400)
+    # null until sensord has read its certificate
+    days = lambda: round(((stats()["control_plane"]["certificate_expires_unix"] or 0) - time.time()) / 86400)
     ok(wait_for(lambda: days() == 30) and works("aged") == 403, "a running sensord renews an old certificate by itself")
     ok(open(f"{aged}/sensor.key").read() != open(f"{WORK}/tls/aged.key").read() and sorted(os.listdir(aged)) == ["ca.pem", "sensor.key", "sensor.pem"], "with a new key")
     ok(wait_for(lambda: stats()["policy_sequence"] > 0 and stats()["control_plane"]["connected"]), "and still gets its bundles")
@@ -673,7 +749,7 @@ try:
             job.result()
     print("ok    SQL schema tests on this PostgreSQL")
     api = serve()
-    for test in (access, publishing, polling, reports, flows, crowd, real_sensor, signing, enrolment):
+    for test in (access, publishing, polling, reports, flows, wazuh, crowd, real_sensor, signing, enrolment):
         test()
     api.send_signal(signal.SIGTERM)
     ok(api.wait(5) == 0, "SIGTERM stops control-api")

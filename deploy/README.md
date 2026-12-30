@@ -86,6 +86,7 @@ docker compose run --rm alert-engine test --rules /etc/ngfw/rules.yaml --destina
 | See and take alerts | `docker compose run --rm admin alerts`, then `docker compose run --rm admin ack --by YOU ID` |
 | Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included, and without them no threat is found in payloads.** Which of them [cause an alert](../controlplane/README.md#deep-packet-inspection) depends on their severity. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
 | Suspicious flows | `ngfw.suspicious_events`; what Suricata found is in `dpi_findings`. Its own files are in the volume `eve` for a day |
+| Alerts from Wazuh | [Set up Wazuh](../controlplane/README.md#wazuh). Token: `docker compose run --rm -T admin wazuh-token --name wazuh-1 --by YOU`. Address: `https://MGMT_IP:8443/v1/webhooks/wazuh`, CA: `keys/api-tls/ca.pem`. `WAZUH_LEVEL` in `.env` sets the level |
 | Another sensor name than `gateway` | Set `SENSOR_NAME` in `.env`, so that `dpi-worker` finds it |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
 

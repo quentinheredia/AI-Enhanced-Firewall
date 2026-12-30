@@ -113,7 +113,8 @@ services:
       - ../db/enrolment.sql:/docker-entrypoint-initdb.d/005_enrolment.sql:ro
       - ../db/alert_engine.sql:/docker-entrypoint-initdb.d/006_alert_engine.sql:ro
       - ../db/telemetry.sql:/docker-entrypoint-initdb.d/007_telemetry.sql:ro
-      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/008_passwords.sh:ro
+      - ../db/wazuh.sql:/docker-entrypoint-initdb.d/008_wazuh.sql:ro
+      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/009_passwords.sh:ro
     networks: [backplane]
     secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password, alert_db_password, dpi_db_password]
     healthcheck:
@@ -127,14 +128,14 @@ services:
     <<: *hardened
     image: ngfw/control-api:${NGFW_VERSION:-dev}
     build: { context: .., dockerfile: controlplane/Dockerfile, target: control-api }
-    command: [serve, --cert, /etc/ngfw/tls/server.pem, --key, /run/secrets/api_tls_key, --client-ca, /etc/ngfw/tls/ca.pem]
+    command: [serve, --cert, /etc/ngfw/tls/server.pem, --key, /run/secrets/api_tls_key, --client-ca, /etc/ngfw/tls/ca.pem, --wazuh-level, "${WAZUH_LEVEL:-12}"]
     environment:
       DATABASE_URL: postgresql://ngfw_gateway@postgres/ngfw
       DATABASE_PASSWORD_FILE: /run/secrets/gateway_db_password
     networks: [backplane, mgmt]
     ports:
       - "127.0.0.1:8443:8443"                # local sensord (mTLS)
-      - "${MGMT_IP:?set MGMT_IP}:8443:8443"  # remote sensors (mTLS)
+      - "${MGMT_IP:?set MGMT_IP}:8443:8443"  # remote sensors (mTLS), Wazuh (token)
     volumes:
       - ./keys/api-tls:/etc/ngfw/tls:ro      # server.pem and ca.pem; see controlplane/README.md
     secrets: [gateway_db_password, api_tls_key]

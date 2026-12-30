@@ -46,12 +46,34 @@ pub async fn register(o: &Options) -> Res<()> {
     Ok(())
 }
 
+fn secret() -> Res<[u8; 32]> {
+    let mut secret = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+    Ok(secret)
+}
+
+/// Prints a token with which a Wazuh manager can deliver alerts. An earlier one of the same
+/// name stops working.
+pub async fn wazuh_token(o: &Options) -> Res<()> {
+    let (name, token) = (o.get("name")?, secret()?);
+    connect(&config()?)
+        .await?
+        .execute(
+            "INSERT INTO wazuh_tokens (name, token_sha256, created_by) VALUES ($1, $2, $3)
+             ON CONFLICT (name) DO UPDATE SET (token_id, token_sha256, created_by, created_at, last_used_at, revoked_at)
+               = (gen_random_uuid(), $2, $3, now(), NULL, NULL)",
+            &[&name, &&sha256(&token)[..], &o.get("by")?],
+        )
+        .await?;
+    eprintln!("This token lets Wazuh manager {name:?} deliver alerts, until it is replaced or revoked:");
+    println!("{}", hex(&token));
+    Ok(())
+}
+
 /// Prints a token with which one sensor can get its first certificate, or a new one after it
 /// lost the old. It works once, for 15 minutes.
 pub async fn token(o: &Options) -> Res<()> {
-    let mut secret = [0; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
-    let text = hex(&secret);
+    let text = hex(&secret()?);
     let token = enroll::Token::parse(&text)?;
     let (name, group) = (o.get("name")?, o.get_or("group", "default"));
     let client = connect(&config()?).await?;

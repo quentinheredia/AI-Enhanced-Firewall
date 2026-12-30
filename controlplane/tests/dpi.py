@@ -60,7 +60,7 @@ def database():
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
     sh(f"psql -qX -h {WORK}/sock -U postgres -d postgres -c 'CREATE DATABASE ngfw'")
-    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry"):
+    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh"):
         sh(f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres -d ngfw -f {REPO}/db/{f}.sql")
     for role in ("dpi", "alert"):
         sql(f"ALTER ROLE ngfw_{role} PASSWORD '{role}-test'")
@@ -300,6 +300,64 @@ def telemetry_rules():
     ok(sql("SELECT count(*) FILTER (WHERE ended_at IS NOT NULL), count(*) > 0 FROM ngfw.active_connections") == "0|t", "maintenance removes connections that ended")
 
 
+def endpoint_alerts():
+    sql("INSERT INTO ngfw.wazuh_tokens (name, token_sha256, created_by) VALUES ('w', sha256('t'), 'x')")
+    number = iter(range(10**6))
+
+    def wazuh(f, disposition="true_positive", ago=0, **kw):
+        a = {"kind": "edr", "key": f"key-{next(number):08}", "id": f"wz/{next(number)}", "disposition": disposition, "severity": 80, "observed": stamp(time.time() - ago), "host_ip": f.src, "host_port": f.sport,
+             "remote_ip": f.dst, "remote_port": f.port, "protocol": 6, "mitre": ["T1071"], "raw": {"rule": "known C2 (rule 100200, level 12)", "agent": "pc-1"}, **kw}
+        sql(f"SELECT ngfw.receive_wazuh_alert(sha256('t'), '{json.dumps(a)}')", "ngfw_gateway")
+        return lambda: sql(f"SELECT match_quality FROM ngfw.edr_siem_correlations WHERE idempotency_key = '{a['key']}'")
+
+    def again():
+        sql("UPDATE ngfw.edr_siem_correlations SET tried_at = now() - interval '1 hour'")
+        sql("SELECT ngfw.rematch_correlations()", "ngfw_gateway")
+
+    n = iter(range(1, 200))
+    flow = lambda verdict="benign", **kw: Flow(verdict, dst=f"192.0.2.{next(n)}", **kw)
+    seen, late, known, minor, weak = flow().report(), flow(), flow("suspicious").report(), flow().report(), flow().report()
+    q = [wazuh(seen), wazuh(late), wazuh(known), wazuh(minor, "unconfirmed"), wazuh(weak, host_port=None)]
+    ok([x() for x in q] == ["five_tuple", "none", "five_tuple", "five_tuple", "host_remote"], "alerts are matched to the flow, or at least to the hosts")
+    begin = time.time()
+    ok(wait_for(lambda: alerts("DET-002", seen.dst)), f"DET-002 fires for a flow that Tier 1 called benign ({time.time() - begin:.1f} s)")
+    context = sql("SELECT context, severity FROM alerting.alerts WHERE rule_id = 'DET-002'")
+    ok("known C2" in context and "pc-1" in context and context.endswith("critical"), "and names Wazuh's rule and the endpoint")
+    late.report()
+    again()
+    ok(q[1]() == "five_tuple" and wait_for(lambda: alerts("DET-002", late.dst)), "also if the flow is reported after the alert")
+    time.sleep(1.5)
+    ok(not any(alerts("DET-002", f.dst) for f in (known, minor, weak)), "not for flows Tier 1 suspected, low levels, or a match without ports")
+
+    old = flow(age=900).report(ended=True, idle_s=600)
+    new = Flow("benign", dst=old.dst)
+    new.sport = old.sport
+    w = wazuh(new)
+    first = w()
+    new.report()
+    again()
+    labelled = sql(f"SELECT flow_uid FROM ngfw.flow_labels JOIN ngfw.flow_decisions USING (flow_started_at, flow_uid) WHERE dst_ip = '{old.dst}'")
+    ok((first, w(), labelled) == ("host_remote", "five_tuple", new.id), "a reused port does not lead to the old flow")
+    inbound = flow()
+    report({**inbound.row(), "direction": "inbound", "src_ip": inbound.dst, "src_port": inbound.port, "dst_ip": inbound.src, "dst_port": inbound.sport})
+    ok(wazuh(inbound)() == "five_tuple", "connections from outside are matched too")
+    ok(sql("SELECT ngfw.receive_wazuh_alert(sha256('no'), '{}') IS NULL", "ngfw_gateway") == "t", "the database checks the token as well")
+
+    # Two hosts with very many flows, and as many alerts as one token may send in an hour.
+    sql(f"""INSERT INTO ngfw.flow_decisions (flow_started_at, flow_uid, sensor_id, sensor_group, model_version_id, community_id, direction, protocol, src_ip, src_port, dst_ip, dst_port,
+          tier1_verdict, tier1_score, tier1_latency_us, final_verdict, edr_covered)
+        SELECT now() - i * interval '100 ms', gen_random_uuid(), '{SENSOR}', 'default', model_version_id, 'c', 'outbound', 6, '192.168.1.99', 1024 + i % 60000, '192.0.2.250', 22, 'benign', 1, 1, 'benign', false
+        FROM generate_series(1, 20000) i, ngfw.model_versions;
+        INSERT INTO ngfw.edr_siem_correlations (source, source_kind, idempotency_key, external_alert_id, disposition, severity, observed_at, host_ip, host_port, remote_ip, remote_port, protocol, raw_payload, tried_at)
+        SELECT 'wazuh', 'siem', 'many-' || i + 10000, i, 'true_positive', 80, now(), '192.168.1.99', 500, '192.0.2.250', 22, 6, '{{}}', now() - interval '1 hour' FROM generate_series(1, 6000) i;
+        ANALYZE ngfw.flow_decisions; ANALYZE ngfw.edr_siem_correlations""")
+    begin = time.time()
+    sql("SELECT ngfw.rematch_correlations()", "ngfw_gateway")
+    took = time.time() - begin
+    ok(took < 8, f"one round of matching stays short under load ({took:.1f} s)")
+    sql("DELETE FROM ngfw.edr_siem_correlations WHERE idempotency_key LIKE 'many-%'; DELETE FROM ngfw.flow_decisions WHERE src_ip = '192.168.1.99'")
+
+
 def load():
     flows = [Flow("benign", dst=f"100.64.{i // 250}.{i % 250}") for i in range(5000)]
     begin = time.time()
@@ -337,7 +395,7 @@ try:
     beating.set()
     threading.Thread(target=beat, daemon=True).start()
     ok(wait_for(lambda: "running" in open(f"{WORK}/dpi-worker.log").read()), "then it starts by itself")
-    for test in (threats, endings, trouble, telemetry_rules, load, health, permissions):
+    for test in (threats, endings, trouble, telemetry_rules, endpoint_alerts, load, health, permissions):
         sql("UPDATE ngfw.sensors SET last_seen_at = now()")
         test()
     ok(process.poll() is None and engine.poll() is None and "panicked" not in open(f"{WORK}/dpi-worker.log").read(), "no panic")

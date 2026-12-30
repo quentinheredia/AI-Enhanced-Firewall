@@ -303,14 +303,14 @@ The eBPF side detects a dead `sensord` through a heartbeat map updated every 100
 ### 9.1 Labels arrive late
 
 1. A flow is recorded in `flow_decisions` with its verdict. No TP/FP/TN/FN is assigned.
-2. EDR/SIEM webhooks arrive over hours or days. Each has a unique `(source, idempotency_key)`; duplicates insert nothing.
+2. EDR/SIEM webhooks arrive over hours or days, or seconds before the flow is reported; matching is then repeated for an hour. Each has a unique `(source, idempotency_key)`; duplicates insert nothing.
 3. Confirmed alerts that match a flow by 5-tuple label it. Weaker matches (host and remote IP only) go to human review, not straight to labels.
 4. After **72 h**, an unlabelled Benign flow from an EDR-covered host counts as a **presumed** TN. Flows from uncovered hosts are excluded: silence from a host nobody watches is not evidence.
 5. Metrics are **recomputed** from labels per hour bucket, never incremented. Replays cannot skew them.
 
 **Bias to know about:** a blocked flow never reaches the endpoint, so EDR can never confirm it. Without correction, precision for blocks is unmeasurable. The system sends a random sample of blocked flows to human review and extrapolates from that sample. Metrics store both observed and estimated counts.
 
-For a homelab without a commercial EDR, Wazuh can fill the webhook role.
+**Status:** alerts from [Wazuh](../controlplane/README.md#wazuh) are received, matched and used as labels; other products are not supported. A Wazuh alert counts as confirmed from a set level on, because Wazuh has no verdicts by people. Not built: `edr_covered` is always false, so all flows are still excluded from the metrics.
 
 ### 9.2 Three metric scopes
 

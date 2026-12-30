@@ -152,7 +152,7 @@ def database():
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
     sh(f"psql -qX -h {WORK}/sock -U postgres -d postgres -c 'CREATE DATABASE ngfw'")
-    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "test_alerting"):
+    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "test_alerting"):
         sh(f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres -d ngfw -f {REPO}/db/{f}.sql")
     for role in ("api", "alert"):
         sql(f"ALTER ROLE ngfw_{role} PASSWORD '{role}-test'")
