@@ -1,0 +1,1 @@
+# Your own Suricata rules. Every *.rules file in this directory is loaded at start.

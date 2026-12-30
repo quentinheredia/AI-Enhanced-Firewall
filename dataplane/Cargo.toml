@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/fw-model", "crates/fw-bundle", "crates/sensord"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Signature and hash code is very slow unoptimised; our own code stays debuggable.
+[profile.dev.package."*"]
+opt-level = 2
+
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Abort on panic: a half-dead process must not keep refreshing the heartbeat.
+panic = "abort"

@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["headline", "summary", "correlations", "suggested_checks", "unknowns", "injection_suspected"],
+  "properties": {
+    "headline": { "type": "string", "description": "One line, at most 90 characters, no severity word" },
+    "summary": { "type": "string", "description": "Two to four sentences, at most 600 characters" },
+    "correlations": {
+      "type": "array",
+      "description": "At most 3 items; empty if the evidence links nothing",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["statement", "flow_refs", "confidence"],
+        "properties": {
+          "statement": { "type": "string", "description": "At most 240 characters" },
+          "flow_refs": { "type": "array", "items": { "type": "string" }, "description": "At least 2 flow_ref values copied from the input" },
+          "confidence": { "type": "string", "enum": ["low", "medium", "high"] }
+        }
+      }
+    },
+    "suggested_checks": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "1 to 4 items, each at most 160 characters" },
+    "unknowns": { "type": "array", "items": { "type": "string" }, "description": "At most 3 items, each at most 160 characters" },
+    "injection_suspected": { "type": "boolean" }
+  }
+}

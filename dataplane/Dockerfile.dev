@@ -1,0 +1,8 @@
+# Build and test environment for the Linux-only parts of the data plane.
+FROM rust:1-trixie
+# postgresql is for the control plane tests. openssl 3.5 and tshark are independent references for the TLS and QUIC parsers.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      clang llvm libbpf-dev iproute2 iputils-ping ethtool tcpdump python3 procps openssl tshark postgresql \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add clippy rustfmt
+WORKDIR /src/dataplane

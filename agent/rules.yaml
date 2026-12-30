@@ -1,0 +1,118 @@
+# Deterministic alerting policy. Loaded by alert-engine at startup; a file that fails
+# validation stops the engine. The LLM never sees or influences this file.
+version: 1
+evaluation_interval: 15s
+
+rules:
+  # ---- Detections
+  - id: DET-001
+    name: Payload-confirmed threat was not blocked from the start
+    source: agent.v_events
+    when: "dpi_status = 'malicious' AND tier1_verdict <> 'malicious'"
+    severity: critical
+    dedup_by: [src_ip, dst_ip]
+  - id: DET-002
+    name: Endpoint alert on a flow Tier 1 called benign (false negative)
+    source: agent.v_correlations
+    when: "disposition = 'true_positive' AND tier1_verdict = 'benign'"
+    severity: high
+    severity_override: { when: "edr_severity >= 80", severity: critical }
+    dedup_by: [host_ip, remote_ip]
+  - id: DET-003
+    name: Many blocked flows from one internal host
+    source: agent.v_block_counts_5m
+    when: "blocked_flows >= 50"
+    severity: high
+    dedup_by: [src_ip]
+  - id: DET-004
+    name: Long-lived suspicious outbound connection
+    source: agent.v_persistent
+    when: "direction = 'outbound' AND verdict = 'suspicious' AND duration_s >= 3600"
+    severity: medium
+    dedup_by: [src_ip, dst_ip]
+
+  # ---- Integrity and health of the firewall itself
+  - id: SYS-001
+    name: Sensor rejected a bundle (signature, replay or hash)
+    source: agent.v_sensor_events
+    when: "kind = 'bundle_rejected'"
+    severity: critical
+    dedup_by: [sensor_id]
+  - id: SYS-002
+    name: Model circuit breaker opened
+    source: agent.v_sensor_events
+    when: "kind = 'breaker_open'"
+    severity: critical
+    dedup_by: [sensor_id]
+  - id: SYS-003
+    name: Sensor silent
+    source: agent.v_sensors
+    when: "silent_s >= 120"
+    severity: high
+    dedup_by: [sensor_id]
+  - id: SYS-005
+    name: Sensor certificate expires within 5 days (renewal is failing)
+    source: agent.v_sensors
+    when: "cert_days_left < 5"
+    severity: high
+    dedup_by: [sensor_id]
+  - id: SYS-004
+    name: DPI is not inspecting (level L3)
+    source: agent.v_sensor_events
+    when: "kind = 'dpi_level' AND (detail->>'level')::int >= 3"
+    severity: high
+    dedup_by: [sensor_id]
+
+  # ---- Model governance, addressed to the Team Lead
+  - id: MOD-001
+    name: Block false-positive rate over twice the target
+    source: agent.v_metrics_24h
+    when: "scope = 'tier1_block' AND false_positive_rate > 0.0002 AND sample_size >= 30"
+    severity: high
+    dedup_by: [model_version_id]
+    roles: [team_lead]
+  - id: MOD-002
+    name: Triage backlog
+    source: agent.v_triage_backlog
+    when: "open_events >= 200 OR oldest_open_h >= 24"
+    severity: low
+    dedup_by: [sensor_group]
+    roles: [team_lead]
+
+routing:            # used unless a rule sets `roles`
+  critical: { security_engineer: [slack, email], team_lead: [teams] }
+  high:     { security_engineer: [slack] }
+  medium:   { security_engineer: [slack] }
+  low:      { security_engineer: [digest] }
+role_overrides:     # how the Team Lead is reached when a rule names that role
+  team_lead: { critical: [teams, email], high: [teams], medium: [email], low: [digest] }
+
+targets:            # names only; addresses and tokens live in deployment secrets
+  security_engineer: { slack: soc-oncall, email: soc-oncall-mail, teams: soc-oncall-teams }
+  team_lead:         { teams: sec-lead, email: sec-lead-mail, slack: sec-lead-dm }
+
+escalation:
+  - { severity: critical, unacknowledged_for: 15m, to: team_lead, via: [teams, email] }
+  - { severity: high,     unacknowledged_for: 60m, to: team_lead, via: [teams] }
+
+dedup:
+  # The same open alert only updates its counter. It is sent again when the severity
+  # rises, or once per window while it is still happening.
+  renotify_after: { critical: 1h, high: 4h, medium: 24h, low: 24h }
+  auto_resolve_after_quiet: { critical: 24h, high: 12h, medium: 6h, low: 6h }
+
+rate_limits:        # rolling hour, per role and channel
+  critical: 20      # separate budget: noise from lower levels cannot use it up
+  other: 10
+  llm_calls_per_hour: 60
+  llm_calls_per_day: 400
+  on_exceeded: digest   # recorded as suppressed and listed in the next digest
+
+digest: { cron: "0 8 * * *", timezone: local }
+
+delivery:
+  max_attempts: 8
+  backoff: { initial: 5s, factor: 3, max: 15m, jitter: 0.2 }
+  retry_on: [timeout, "429", "5xx"]      # honour Retry-After
+  never_retry_on: ["400", "401", "403", "404"]
+  on_final_failure: next_channel_for_role

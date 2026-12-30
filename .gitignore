@@ -1,0 +1,8 @@
+target/
+__pycache__/
+deploy/.env
+deploy/keys/
+deploy/models/
+deploy/root-ca/
+deploy/secrets/
+.DS_Store

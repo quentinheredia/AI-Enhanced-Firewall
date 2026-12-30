@@ -1,0 +1,181 @@
+//! Commands for operators: make a sensor known, and publish a signed bundle.
+
+use control_api::{config, connect, sensor_id, Options, Res};
+use fw_bundle::keys::KeyRing;
+use fw_bundle::policy::Policy;
+use fw_bundle::release::{self, Kind, Stage};
+use fw_bundle::{enroll, hex, sha256, tar, x509};
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+use uuid::Uuid;
+
+/// Adds a sensor, or gives a known one its new certificate.
+pub async fn register(o: &Options) -> Res<()> {
+    let certificate = CertificateDer::from_pem_file(o.file()?)?;
+    let id = sensor_id(&certificate)?;
+    let (_, expires) = x509::validity(&certificate).ok_or("cannot read the certificate's validity")?;
+    let expires = UNIX_EPOCH + Duration::from_secs(expires);
+    let (name, group) = (o.get("name")?, o.get_or("group", "default"));
+    let changed = connect(&config()?)
+        .await?
+        .execute(
+            "INSERT INTO sensors (sensor_id, name, sensor_group, arch, backend, cert_sha256, cert_expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (sensor_id) DO UPDATE
+             SET (name, sensor_group, arch, backend, cert_sha256, cert_expires_at, next_cert_sha256, next_cert_expires_at)
+               = (EXCLUDED.name, EXCLUDED.sensor_group, EXCLUDED.arch, EXCLUDED.backend, EXCLUDED.cert_sha256,
+                  EXCLUDED.cert_expires_at, NULL, NULL)
+             WHERE sensors.revoked_at IS NULL",
+            &[
+                &id,
+                &name,
+                &group,
+                &o.get("arch")?,
+                &o.get("backend")?,
+                &&sha256(&certificate)[..],
+                &expires,
+            ],
+        )
+        .await?;
+    if changed == 0 {
+        return Err(format!("sensor {id} is revoked; issue a certificate with a new ID").into());
+    }
+    println!("sensor {id} ({name}) is registered in group {group}");
+    Ok(())
+}
+
+/// Prints a token with which one sensor can get its first certificate, or a new one after it
+/// lost the old. It works once, for 15 minutes.
+pub async fn token(o: &Options) -> Res<()> {
+    let mut secret = [0; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+    let text = hex(&secret);
+    let token = enroll::Token::parse(&text)?;
+    let (name, group) = (o.get("name")?, o.get_or("group", "default"));
+    let client = connect(&config()?).await?;
+    let known = client
+        .query_opt(
+            "SELECT sensor_id, revoked_at IS NULL FROM sensors WHERE name = $1",
+            &[&name],
+        )
+        .await?;
+    if known.as_ref().is_some_and(|r| !r.get::<_, bool>(1)) {
+        return Err(format!("sensor {name:?} is revoked; use a new name").into());
+    }
+    let id: Option<Uuid> = known.map(|r| r.get(0));
+    client
+        .execute(
+            "INSERT INTO enrolment_tokens (token_id, mac_key, sensor_id, name, sensor_group, arch, backend, created_by)
+             VALUES ($1, $2, COALESCE($3, gen_random_uuid()), $4, $5, $6, $7, $8)",
+            &[&&token.id[..], &&token.mac_key[..], &id, &name, &group, &o.get("arch")?, &o.get("backend")?, &o.get("by")?],
+        )
+        .await?;
+    let effect = if id.is_some() {
+        "replaces the certificate of"
+    } else {
+        "adds"
+    };
+    eprintln!("This token {effect} sensor {name:?} in group {group}. It works once, within 15 minutes:");
+    println!("{text}");
+    Ok(())
+}
+
+/// Stores a signed bundle for delivery. Until the signer service exists, bundles are signed
+/// elsewhere; this checks them, so that a bad file does not reach every sensor.
+pub async fn publish(o: &Options) -> Res<()> {
+    let bundle = std::fs::read(o.file()?)?;
+    let keys = KeyRing::from_dir(Path::new(o.get("keys")?))?;
+    let by = o.get("by")?;
+    let files = tar::read(
+        &bundle,
+        &[
+            ("manifest.json", 4096),
+            ("manifest.sig", 64),
+            ("payload.bin", 40 << 20),
+        ],
+    )?;
+    let claimed: release::Manifest = serde_json::from_slice(files[0])?;
+
+    let mut client = connect(&config()?).await?;
+    let t = client.transaction().await?;
+    // One at a time, or two publishers could store sequences in the wrong order.
+    t.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('ngfw publish ' || $1, 0))",
+        &[&claimed.sensor_group],
+    )
+    .await?;
+    let kind = match claimed.kind {
+        Kind::Acl => "acl",
+        Kind::Model => "model",
+    };
+    let last: i64 = t
+        .query_one(
+            "SELECT COALESCE(max(sequence), 0) FROM signed_bundles
+             WHERE sensor_group = $1 AND kind = $2::text::bundle_kind",
+            &[&claimed.sensor_group, &kind],
+        )
+        .await?
+        .get(0);
+    let m = release::verify(&bundle, &keys, &claimed.sensor_group, |_| last as u64)?.manifest;
+    if m.stage != Stage::Enforce {
+        return Err("shadow bundles are not supported by sensors yet".into());
+    }
+    let model = match m.kind {
+        Kind::Acl => {
+            Policy::parse(files[2])?;
+            None
+        }
+        Kind::Model => Some(approved_model(&t, &m.sensor_group, files[2]).await?),
+    };
+    t.execute(
+        "INSERT INTO signed_bundles (kind, sensor_group, sequence, model_version_id, manifest,
+                                     payload, payload_sha256, signature, signing_key_id, requested_by)
+         VALUES ($1::text::bundle_kind, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        &[
+            &kind,
+            &m.sensor_group,
+            &i64::try_from(m.sequence)?,
+            &model,
+            &files[0],
+            &files[2],
+            &&sha256(files[2])[..],
+            &files[1],
+            &m.key_id,
+            &by,
+        ],
+    )
+    .await?;
+    t.commit().await?;
+    println!(
+        "published {kind} bundle {} for group {}",
+        m.sequence, m.sensor_group
+    );
+    Ok(())
+}
+
+/// A valid signature is not enough: a named person must have approved exactly this model.
+async fn approved_model(t: &tokio_postgres::Transaction<'_>, group: &str, payload: &[u8]) -> Res<Uuid> {
+    let files = tar::read(
+        payload,
+        &[
+            ("manifest.json", 65_536),
+            ("manifest.sig", 64),
+            ("model.fwt", 4 << 20),
+            ("selftest.bin", 1 << 20),
+        ],
+    )?;
+    let hash = sha256(files[2]);
+    let row = t
+        .query_opt(
+            "SELECT model_version_id FROM model_versions
+             WHERE sensor_group = $1 AND artifact_sha256 = $2 AND status IN ('approved', 'canary', 'active')
+             ORDER BY created_at DESC LIMIT 1",
+            &[&group, &&hash[..]],
+        )
+        .await?;
+    Ok(row
+        .ok_or_else(|| format!("no approved model in group {group} has artifact {}", hex(&hash)))?
+        .get(0))
+}

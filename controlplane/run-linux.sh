@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Builds and tests control-api in Docker, with PostgreSQL and the real sensord. The container
+# is privileged because sensord loads eBPF programs; it has its own network.
+set -euo pipefail
+cd "$(dirname "$0")"
+image=ngfw-dev:3   # the same as in dataplane/run-linux.sh
+docker image inspect $image >/dev/null 2>&1 || docker build -t $image -f ../dataplane/Dockerfile.dev ../dataplane
+mounts=(-v "$PWD/..:/src" -v ngfw-cargo:/usr/local/cargo/registry -v ngfw-target2:/target)
+docker run --rm "${mounts[@]}" $image bash -ec '
+  cd /src/dataplane && CARGO_TARGET_DIR=/target cargo build -q --workspace --features fw-bundle/dev-tools
+  cd /src/controlplane && CARGO_TARGET_DIR=/target/controlplane cargo build -q'
+docker run --rm "${mounts[@]}" --privileged $image \
+  timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug

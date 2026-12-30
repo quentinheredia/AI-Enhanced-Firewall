@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ngfw:fwmodel-manifest:1",
+  "title": ".fwmodel manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest_version", "model", "backend", "features", "preprocessing", "output", "thresholds", "budgets", "artifact", "self_test", "provenance", "publisher_key_id"],
+  "properties": {
+    "manifest_version": { "const": 1 },
+    "model": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "version", "description"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$" },
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "description": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "backend": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "format_version", "device_classes"],
+      "properties": {
+        "type": { "enum": ["tree", "wasm", "onnx"] },
+        "format_version": { "type": "integer", "minimum": 1, "description": "tree: FWT version; wasm: harness ABI version; onnx: main opset" },
+        "device_classes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["edge-mips", "edge-arm", "host-x86_64", "host-arm64"] } }
+      }
+    },
+    "features": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "used"],
+      "properties": {
+        "schema": { "type": "integer", "minimum": 1 },
+        "used": { "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$" }, "description": "Feature names without the FW_ prefix. Checked against the artifact." }
+      }
+    },
+    "preprocessing": {
+      "type": "object", "additionalProperties": false,
+      "required": ["location", "input", "missing"],
+      "properties": {
+        "location": { "enum": ["in_artifact", "none"], "description": "The data plane applies no preprocessing. Scaling is inside the artifact or not needed." },
+        "input": { "enum": ["q_i32", "f_f32"] },
+        "missing": { "enum": ["bitmask", "nan"] },
+        "notes": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "output": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "calibrated", "reason_codes"],
+      "properties": {
+        "kind": { "enum": ["score", "class_probabilities"] },
+        "tensor": { "type": "string", "maxLength": 128 },
+        "malicious_class_index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "calibrated": { "type": "boolean" },
+        "reason_codes": { "type": "object", "maxProperties": 256, "additionalProperties": { "type": "string", "maxLength": 80 }, "propertyNames": { "pattern": "^[1-9][0-9]{0,4}$" } }
+      }
+    },
+    "thresholds": {
+      "type": "object", "additionalProperties": false,
+      "required": ["default", "bounds"],
+      "properties": {
+        "default": {
+          "type": "object", "additionalProperties": false, "required": ["escalate", "drop"],
+          "properties": {
+            "escalate": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "drop": { "anyOf": [{ "type": "number", "exclusiveMinimum": 0, "maximum": 1 }, { "const": "never" }] }
+          }
+        },
+        "bounds": {
+          "type": "object", "additionalProperties": false, "required": ["escalate_min", "drop_min"],
+          "description": "Lowest runtime values at which the golden-set gates still pass.",
+          "properties": {
+            "escalate_min": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "drop_min": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+          }
+        }
+      }
+    },
+    "budgets": {
+      "type": "object", "additionalProperties": false,
+      "required": ["p99_latency_us", "memory_bytes"],
+      "properties": {
+        "p99_latency_us": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "memory_bytes": { "type": "integer", "minimum": 1, "maximum": 268435456 },
+        "wasm_fuel": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "artifact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["file", "bytes", "sha256"],
+      "properties": {
+        "file": { "enum": ["model.fwt", "model.wasm", "model.onnx"] },
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 33554432 },
+        "sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "self_test": {
+      "type": "object", "additionalProperties": false,
+      "required": ["file", "cases", "sha256", "tolerance_q16"],
+      "properties": {
+        "file": { "const": "selftest.bin" },
+        "cases": { "type": "integer", "minimum": 32, "maximum": 1024 },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "tolerance_q16": { "type": "integer", "minimum": 0, "maximum": 66, "description": "0 for tree and wasm; up to 0.001 for onnx" }
+      }
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["created_at", "training_data_id", "golden_dataset_id", "verifier_version", "report_sha256"],
+      "properties": {
+        "created_at": { "type": "string", "format": "date-time" },
+        "training_data_id": { "type": "string", "maxLength": 128 },
+        "golden_dataset_id": { "type": "string", "maxLength": 128 },
+        "source_framework": { "type": "string", "maxLength": 128 },
+        "verifier_version": { "type": "string", "maxLength": 32 },
+        "report_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "publisher_key_id": { "type": "string", "pattern": "^[a-z0-9-]{1,64}$" }
+  },
+  "$defs": { "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" } }
+}

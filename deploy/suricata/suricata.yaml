@@ -1,0 +1,52 @@
+%YAML 1.1
+---
+# Passive DPI on the mirror (dpi1). It sees copies only and cannot block or delay anything.
+suricata-version: "8.0"
+
+vars:
+  address-groups:
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,fc00::/7]"
+    EXTERNAL_NET: "!$HOME_NET"
+
+classification-file: /usr/share/suricata/classification.config
+reference-config-file: /usr/share/suricata/reference.config
+default-rule-path: /var/lib/suricata/rules
+rule-files: ["*.rules"]
+
+af-packet:
+  - interface: dpi1
+    cluster-id: 99
+    cluster-type: cluster_flow
+    defrag: yes
+    use-mmap: yes
+    tpacket-v3: yes
+    threads: 4               # one per CPU in DPI_CPUS
+    ring-size-bytes: 16mb    # per thread
+    # The mirror may carry checksums that the network card was meant to fill in.
+    checksum-checks: kernel
+
+stream:
+  # Mirroring can start or resume in the middle of a connection.
+  midstream: true
+  reassembly:
+    depth: 1 MiB
+
+default-log-dir: /var/log/suricata/
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      community-id: true
+      types:
+        - alert
+        - anomaly
+        - stats: { totals: yes, threads: no }
+stats: { enabled: yes, interval: 60 }
+
+logging:
+  default-log-level: notice
+  outputs:
+    - console: { enabled: yes }
+
+unix-command: { enabled: no }

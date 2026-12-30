@@ -1,0 +1,81 @@
+# Run the stack on one host
+
+Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api` and `signer`. The services in the profile `planned`, and `modeld`, are designed but not written.
+
+You need a dedicated Linux router with kernel 6.6 or later, Docker with Compose, `ethtool`, and OpenSSL 3. `sensord` runs on CPUs 2 and 3 and Suricata on 4 to 7; on a smaller machine set `SENSOR_CPUS` and `DPI_CPUS`.
+
+Run everything as root in this directory.
+
+## 1. Prepare the host
+
+Docker drops routed traffic unless `/etc/docker/daemon.json` contains `"ip-forward-no-drop": true`. Set it and reboot. Then:
+
+```bash
+LAN_IF=lan0 WAN_IF=wan0 ./host-setup.sh
+```
+
+**Run it again after every boot.** Until then `sensord` cannot start and **nothing is filtered**.
+
+## 2. Settings, passwords and keys
+
+`MGMT_IP` is the address on which other sensors reach the control plane.
+
+<!-- setup: deploy/test/stack.py runs this block -->
+```bash
+cat > .env <<END
+LAN_IF=lan0
+WAN_IF=wan0
+MGMT_IP=192.0.2.10
+SIGNING_KEY_ID=rel-2026-a
+END
+umask 077
+mkdir -p root-ca secrets models keys/api-tls keys/issuing-ca keys/sensor-tls keys/bundle-pub/release keys/bundle-pub/publisher
+for name in pg_superuser api_db gateway_db signer_db; do openssl rand -hex 32 > secrets/${name}_password; done
+chgrp 999 secrets/*_password && chmod 640 secrets/*_password   # group of postgres in its container
+
+P256="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+CA="-CA root-ca/ca.pem -CAkey root-ca/root.key"
+openssl req -x509 $P256 -subj "/CN=NGFW root" -days 3650 -addext keyUsage=critical,keyCertSign,cRLSign -keyout root-ca/root.key -out root-ca/ca.pem
+openssl req -x509 $P256 -subj "/CN=NGFW issuing" -days 1825 $CA -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign,cRLSign -keyout secrets/issuing_ca_key -out keys/issuing-ca/issuing.pem
+openssl req -x509 $P256 -subj "/CN=control-api" -days 365 $CA -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth -addext subjectAltName=IP:127.0.0.1,IP:192.0.2.10 -keyout secrets/api_tls_key -out keys/api-tls/server.pem
+cp root-ca/ca.pem keys/api-tls/
+cp root-ca/ca.pem keys/sensor-tls/
+
+docker compose build
+docker run --rm --network none -v "$PWD/root-ca:/out" ngfw/signer:dev keygen --key-id rel-2026-a /out
+mv root-ca/rel-2026-a.secret secrets/bundle_signing_key
+mv root-ca/rel-2026-a.pub keys/bundle-pub/release/
+```
+
+Move `root-ca/` to a machine that stays offline, with a copy of `secrets/bundle_signing_key`. **Whoever has the signing key controls every sensor.** What the keys are for: [control plane](../controlplane/README.md#certificates).
+
+## 3. Start
+
+The control plane first, then the sensor with a one-time token:
+
+<!-- start: deploy/test/stack.py runs this block -->
+```bash
+docker compose up -d --wait postgres control-api signer
+docker compose run --rm -T admin token --name gateway --arch "$(uname -m)" --backend ebpf --by "$USER" > keys/sensor-tls/token
+docker compose run --rm --no-deps sensord enroll --control-url https://127.0.0.1:8443 --token-file /etc/ngfw/tls/token
+rm keys/sensor-tls/token
+docker compose up -d --wait
+```
+
+## Operate
+
+| Task | How |
+|---|---|
+| Change rules, release models | [Control plane](../controlplane/README.md#change-the-policy). SQL: `docker compose exec postgres psql -U postgres ngfw`. Model files go to `models/`, their authors' public keys to `keys/bundle-pub/publisher/` |
+| See what the sensor does | `docker compose exec sensord ngfwctl stats --json` |
+| Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included**, so without them it reports only protocol errors |
+| Suricata alerts | `/var/log/suricata/eve.json` in the volume `eve`. Nothing reads or rotates it yet, so watch its size |
+| Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
+
+## Test
+
+```bash
+./test/run.sh
+```
+
+Runs this page's commands and then real traffic through the whole stack, in a Docker host of its own inside a privileged container. Nothing on your machine's Docker is touched except the images `ngfw/*:dev` and `ngfw-stack-test`, and the volume `ngfw-stack-test`.

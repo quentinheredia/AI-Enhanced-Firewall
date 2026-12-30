@@ -1,0 +1,248 @@
+# Phase 2 baseline: both planes on one dedicated Linux host (kernel >= 6.6).
+# Setup: deploy/README.md. Services in the profile "planned" are designed but not written yet.
+
+name: ngfw
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  # ---------------------------------------------------------------- DATA PLANE
+  sensord:
+    <<: *hardened
+    image: ngfw/sensord:${NGFW_VERSION:-dev}
+    build: { context: .., dockerfile: dataplane/Dockerfile }
+    command: [--lan, "${LAN_IF:?set LAN_IF}", --mirror, dpi0, --control-url, "https://127.0.0.1:8443"]
+    init: true
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW, BPF, PERFMON, SYS_NICE]
+    cpuset: "${SENSOR_CPUS:-2,3}"
+    ulimits: { rtprio: 50, memlock: -1 }
+    tmpfs: ["/run/ngfw:size=1m,mode=0700"]
+    volumes:
+      # Pinned programs. Not only the subdirectory ngfw, which cannot be a mount point in /sys.
+      - /sys/fs/bpf:/sys/fs/bpf
+      - sensor-state:/var/lib/ngfw
+      # Public keys only. The sensor can verify bundles but never sign them.
+      - ./keys/bundle-pub:/etc/ngfw/keys:ro
+      # ca.pem, and the certificate that sensord gets and renews by itself
+      - ./keys/sensor-tls:/etc/ngfw/tls
+    healthcheck:
+      test: ["CMD", "ngfwctl", "stats"]
+      interval: 10s
+      timeout: 3s
+    # Deliberately no depends_on: enforcement must not wait for the control plane.
+
+  # Only for ONNX models: `docker compose --profile onnx up`. ONNX Runtime is a large C++
+  # library, so it runs outside sensord. sensord verifies the bundle, then hands over the
+  # artifact and shared memory as file descriptors on this socket.
+  modeld:
+    <<: *hardened
+    profiles: [onnx]
+    image: ngfw/modeld:${NGFW_VERSION:-dev}
+    network_mode: none
+    cpuset: "${MODEL_CPUS:-1}"
+    mem_limit: 640m      # active + shadow at 256 MB each, plus the supervisor
+    pids_limit: 16
+    volumes: ["model-ipc:/run/modeld"]
+
+  # -------------------------------------------------------------------- TIER 2
+  suricata:
+    <<: *hardened
+    image: jasonish/suricata:8.0
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW, SYS_NICE, SETUID, SETGID, SETPCAP, DAC_OVERRIDE]
+    # Starts as root and then keeps only the first three capabilities.
+    entrypoint: [suricata, --af-packet=dpi1, --user, suricata, --group, suricata]
+    cpuset: "${DPI_CPUS:-4,5,6,7}"
+    mem_limit: 4g
+    tmpfs: ["/tmp:size=64m", "/run:size=16m", "/var/lib/suricata/cache:size=256m"]
+    volumes:
+      - ./suricata/suricata.yaml:/etc/suricata/suricata.yaml:ro
+      - ./suricata/rules:/var/lib/suricata/rules:ro
+      - eve:/var/log/suricata
+
+  dpi-worker:
+    <<: *hardened
+    profiles: [planned]
+    image: ngfw/dpi-worker:${NGFW_VERSION:-dev}
+    network_mode: host
+    cap_add: [NET_RAW]
+    environment:
+      DATABASE_URL: postgresql:///ngfw?host=/var/run/postgresql&user=ngfw_dpi
+      CAPTURE_IF: dpi1
+      PCAP_TTL: 72h
+      PCAP_MAX_BYTES: "21474836480"
+      PCAP_MAX_FLOW_BYTES: "262144"
+    volumes:
+      - eve:/var/log/suricata:ro
+      - pcap:/var/lib/ngfw/pcap
+      - pgsock:/var/run/postgresql
+    secrets: [dpi_db_password]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # ------------------------------------------------------------- CONTROL PLANE
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    shm_size: 1g
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - wal_compression=on
+    environment:
+      POSTGRES_DB: ngfw
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_superuser_password
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256 --auth-host=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - pgsock:/var/run/postgresql
+      - ../db/schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ../db/alerting.sql:/docker-entrypoint-initdb.d/002_alerting.sql:ro
+      - ../db/model_harness.sql:/docker-entrypoint-initdb.d/003_model_harness.sql:ro
+      - ../db/signing.sql:/docker-entrypoint-initdb.d/004_signing.sql:ro
+      - ../db/enrolment.sql:/docker-entrypoint-initdb.d/005_enrolment.sql:ro
+      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/006_passwords.sh:ro
+    networks: [backplane]
+    secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password]
+    healthcheck:
+      # Over TCP, because while the database is being created it answers on the socket only
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d ngfw"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  control-api:
+    <<: *hardened
+    image: ngfw/control-api:${NGFW_VERSION:-dev}
+    build: { context: .., dockerfile: controlplane/Dockerfile, target: control-api }
+    command: [serve, --cert, /etc/ngfw/tls/server.pem, --key, /run/secrets/api_tls_key, --client-ca, /etc/ngfw/tls/ca.pem]
+    environment:
+      DATABASE_URL: postgresql://ngfw_gateway@postgres/ngfw
+      DATABASE_PASSWORD_FILE: /run/secrets/gateway_db_password
+    networks: [backplane, mgmt]
+    ports:
+      - "127.0.0.1:8443:8443"                # local sensord (mTLS)
+      - "${MGMT_IP:?set MGMT_IP}:8443:8443"  # remote sensors (mTLS)
+    volumes:
+      - ./keys/api-tls:/etc/ngfw/tls:ro      # server.pem and ca.pem; see controlplane/README.md
+    secrets: [gateway_db_password, api_tls_key]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # For operators: docker compose run --rm admin token --name ...
+  admin:
+    <<: *hardened
+    restart: "no"
+    profiles: [admin]
+    image: ngfw/control-api:${NGFW_VERSION:-dev}
+    environment:
+      DATABASE_URL: postgresql://ngfw_api@postgres/ngfw
+      DATABASE_PASSWORD_FILE: /run/secrets/api_db_password
+    networks: [backplane]
+    secrets: [api_db_password]
+
+  signer:
+    <<: *hardened
+    image: ngfw/signer:${NGFW_VERSION:-dev}
+    build: { context: .., dockerfile: controlplane/Dockerfile, target: signer }
+    command: [run, --key, /run/secrets/bundle_signing_key, --key-id, "${SIGNING_KEY_ID:?set SIGNING_KEY_ID}", --publishers, /etc/ngfw/publisher, --models, /var/lib/ngfw/models, --ca-cert, /etc/ngfw/ca/issuing.pem, --ca-key, /run/secrets/issuing_ca_key]
+    network_mode: none
+    environment:
+      DATABASE_URL: postgresql://ngfw_signer@/ngfw?host=/var/run/postgresql
+      DATABASE_PASSWORD_FILE: /run/secrets/signer_db_password
+    volumes:
+      - pgsock:/var/run/postgresql   # its only connection to anything
+      - ./models:/var/lib/ngfw/models:ro
+      - ./keys/bundle-pub/publisher:/etc/ngfw/publisher:ro
+      - ./keys/issuing-ca:/etc/ngfw/ca:ro   # issuing.pem; the root key stays offline
+    secrets: [bundle_signing_key, issuing_ca_key, signer_db_password]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  ml-worker:
+    <<: *hardened
+    profiles: [planned]
+    image: ngfw/ml-worker:${NGFW_VERSION:-dev}
+    networks: [backplane]
+    cpus: 4
+    mem_limit: 8g
+    volumes:
+      - ./models:/var/lib/ngfw/models
+      - ./golden:/var/lib/ngfw/golden:ro
+    secrets: [ml_db_password]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  dashboard:
+    <<: *hardened
+    profiles: [planned]
+    image: ngfw/dashboard:${NGFW_VERSION:-dev}
+    networks: [mgmt]
+    ports: ["${MGMT_IP:?set MGMT_IP}:443:8080"]
+    environment: { API_URL: "https://control-api:8443" }
+
+  # ------------------------------------------------- REPORTING AGENT (Pass 2)
+  alert-engine:
+    <<: *hardened
+    profiles: [planned]
+    image: ngfw/alert-engine:${NGFW_VERSION:-dev}
+    networks: [backplane, llm, egress]
+    environment: { SUMMARIZER_URL: "http://summarizer:8090", SUMMARIZER_TIMEOUT: 30s }
+    volumes: ["../agent/rules.yaml:/etc/ngfw/rules.yaml:ro"]
+    secrets: [alert_db_password, slack_bot_token, teams_workflow_url, smtp_password]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  summarizer:
+    <<: *hardened
+    profiles: [planned]
+    image: ngfw/summarizer:${NGFW_VERSION:-dev}
+    # Not on backplane: it cannot reach PostgreSQL, control-api or the signer.
+    networks: [llm, egress]
+    volumes:
+      - ../agent/system_prompt.md:/etc/ngfw/system_prompt.md:ro
+      - ../agent/llm_output.schema.json:/etc/ngfw/llm_output.schema.json:ro
+    secrets: [llm_api_key]
+
+networks:
+  backplane: { internal: true }
+  llm: { internal: true }
+  mgmt: {}
+  egress: {}
+
+volumes:
+  pgdata:
+  pgsock:
+  pcap:
+  eve:
+  sensor-state:
+  model-ipc:
+
+secrets:
+  pg_superuser_password: { file: ./secrets/pg_superuser_password }
+  api_db_password: { file: ./secrets/api_db_password }
+  gateway_db_password: { file: ./secrets/gateway_db_password }
+  dpi_db_password: { file: ./secrets/dpi_db_password }
+  ml_db_password: { file: ./secrets/ml_db_password }
+  signer_db_password: { file: ./secrets/signer_db_password }
+  alert_db_password: { file: ./secrets/alert_db_password }
+  api_tls_key: { file: ./secrets/api_tls_key }
+  issuing_ca_key: { file: ./secrets/issuing_ca_key }
+  bundle_signing_key: { file: ./secrets/bundle_signing_key }
+  slack_bot_token: { file: ./secrets/slack_bot_token }
+  teams_workflow_url: { file: ./secrets/teams_workflow_url }
+  smtp_password: { file: ./secrets/smtp_password }
+  llm_api_key: { file: ./secrets/llm_api_key }
