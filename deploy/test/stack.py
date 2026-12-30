@@ -88,7 +88,7 @@ def network():
         ip -n {ns} addr add {net}.2/24 dev eth0; ip -n {ns} link set lo up; ip -n {ns} link set eth0 up
         ip -n {ns} route add default via {net}.1""")
     for ns in ("cli", "srv"):
-        subprocess.Popen(["ip", "netns", "exec", ns, "python3", "-c", SERVER, "8080", "25"])
+        subprocess.Popen(["ip", "netns", "exec", ns, "python3", "-c", SERVER, "8080", "25", "4444", "8443"])
     sh("ip addr add 192.0.2.10/32 dev lo")
 
 
@@ -138,11 +138,12 @@ def main():
     ok(wait_for(lambda: sql("SELECT signing_key_id FROM ngfw.model_versions") == "rel-2026-a"), "an approved model is signed")
     sql(f"SELECT ngfw.activate_model('{model}', 'jane')")
     ok(wait_for(lambda: stats()["model_sequence"] > 0), "and, once activated, runs in sensord")
+    ok(wait_for(lambda: not talk(4444)) and talk(), "it blocks the connections it judges malicious, and no others")
 
-    # DPI.
-    open(f"{DEPLOY}/suricata/rules/test.rules", "w").write('alert tcp any any -> any 8080 (msg:"stack test"; flow:to_server; content:"EVIL-MARKER"; sid:1000001; rev:1;)\n')
+    # DPI. The model finds port 8443 suspicious; of harmless connections only the start is mirrored.
+    open(f"{DEPLOY}/suricata/rules/test.rules", "w").write('alert tcp any any -> any 8443 (msg:"stack test"; flow:to_server; content:"EVIL-MARKER"; sid:1000001; rev:1;)\n')
     sh("docker compose restart suricata")
-    ok(wait_for(lambda: talk(text="EVIL-MARKER") and [e for e in eve() if e["event_type"] == "alert"], 30), "Suricata raises an alert for mirrored traffic")
+    ok(wait_for(lambda: talk(8443, "EVIL-MARKER") and [e for e in eve() if e["event_type"] == "alert"], 30), "Suricata raises an alert for mirrored traffic")
     alerts = [e for e in eve() if e["event_type"] == "alert"]
     ok(alerts and alerts[0]["src_ip"] == "10.1.0.2" and "community_id" in alerts[0], "with the right addresses and a community ID")
     ok(sh("docker compose exec -T suricata sh -c 'grep ^Uid: /proc/1/status'").split()[1] != "0", "and does not run as root")
@@ -150,8 +151,8 @@ def main():
     # Isolation.
     networks = lambda service: sh(f"docker inspect -f '{{{{.HostConfig.NetworkMode}}}}' $(docker compose ps -q {service})")
     ok(networks("signer") == "none", "the signer has no network")
-    listening = sh("ss -Htln '( sport = :8443 or sport = :5432 )'")
-    ok("127.0.0.1:8443" in listening and "192.0.2.10:8443" in listening and "0.0.0.0" not in listening and "5432" not in listening, "only port 8443 is published, on two addresses")
+    listening = {line.split()[3] for line in sh("ss -Htln '( sport = :8443 or sport = :5432 )'").splitlines()}
+    ok(listening == {"127.0.0.1:8443", "192.0.2.10:8443"}, "only port 8443 is published, on two addresses")
 
     # Failures.
     sh("docker compose stop control-api postgres signer suricata")

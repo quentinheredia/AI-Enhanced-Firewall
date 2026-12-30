@@ -1,6 +1,6 @@
 # Deliverable 1: Decoupled 3-Phase Architecture and Docker Topology
 
-Companion files: [docker-compose.yml](../deploy/docker-compose.yml), [host-setup.sh](../deploy/host-setup.sh), [ngfw4.nft](../deploy/openwrt/ngfw4.nft), [schema.sql](../db/schema.sql).
+To run it: [deploy/README.md](../deploy/README.md). Companion files: [docker-compose.yml](../deploy/docker-compose.yml), [host-setup.sh](../deploy/host-setup.sh), [ngfw4.nft](../deploy/openwrt/ngfw4.nft), [schema.sql](../db/schema.sql).
 
 Numbers marked **(target)** are design budgets to be proven by the [benchmark harness](06-benchmark.md). They are not measurements.
 
@@ -135,7 +135,7 @@ The 1 Gbps SLA applies to the Phase 2 x86_64/ARM64 host. A 256 MB MIPS router ma
 |---|---|---|---|---|
 | `sensord` | host | `NET_ADMIN`, `NET_RAW`, `BPF`, `PERFMON` | Tier 1, enforcement, telemetry | Pinned eBPF keeps enforcing (section 8) |
 | `modeld` (only for ONNX) | **none** (Unix socket + shared memory) | none | Runs ONNX models outside `sensord` | Breaker opens; baseline policy applies |
-| `suricata` | host, reads `dpi1` only | `NET_RAW`, `NET_ADMIN`, `SYS_NICE` | Tier 2 DPI, writes EVE JSON | Suspicious flows marked `shed` |
+| `suricata` | host, reads `dpi1` only | `NET_RAW`, `NET_ADMIN`, `SYS_NICE`; four more only while starting | Tier 2 DPI, writes EVE JSON | Suspicious flows marked `shed` |
 | `dpi-worker` | host; reaches PostgreSQL over a shared Unix socket | `NET_RAW` | EVE → findings, PCAP snippets, DPI verdicts | Queue grows to its bound, then sheds |
 | `control-api` | backplane + `mgmt`, publishes 8443 | none | Sensor API, webhooks, dashboard API, correlation | Sensors run on last-known-good |
 | `signer` | **none** (PostgreSQL over a Unix socket) | none, sole holder of the signing key | Signs ACLs and approved models | No new bundles; nothing else changes |

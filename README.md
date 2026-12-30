@@ -2,7 +2,7 @@
 
 | Deliverable | Document | Supporting files |
 |---|---|---|
-| 1. Architecture and Docker topology | [01-architecture](docs/01-architecture.md) | [Compose](deploy/docker-compose.yml), [host setup](deploy/host-setup.sh), [OpenWRT nftables](deploy/openwrt/ngfw4.nft) |
+| 1. Architecture and Docker topology | [01-architecture](docs/01-architecture.md) | [how to run it](deploy/README.md), [Compose](deploy/docker-compose.yml), [host setup](deploy/host-setup.sh), [OpenWRT nftables](deploy/openwrt/ngfw4.nft) |
 | 2. Sequence diagram | [02-sequence](docs/02-sequence.md) | |
 | 3. PostgreSQL DDL | [schema.sql](db/schema.sql) | [tests](db/test_schema.sql) |
 | 4. TLS 1.3 analysis | [04-tls13](docs/04-tls13.md) | |

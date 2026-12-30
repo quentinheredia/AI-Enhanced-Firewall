@@ -68,7 +68,7 @@ docker compose up -d --wait
 |---|---|
 | Change rules, release models | [Control plane](../controlplane/README.md#change-the-policy). SQL: `docker compose exec postgres psql -U postgres ngfw`. Model files go to `models/`, their authors' public keys to `keys/bundle-pub/publisher/` |
 | See what the sensor does | `docker compose exec sensord ngfwctl stats --json` |
-| Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included**, so without them it reports only protocol errors |
+| Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included**, so without them it reports only protocol errors. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
 | Suricata alerts | `/var/log/suricata/eve.json` in the volume `eve`. Nothing reads or rotates it yet, so watch its size |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
 

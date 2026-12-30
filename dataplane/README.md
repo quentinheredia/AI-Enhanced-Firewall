@@ -24,6 +24,8 @@ Everything, in Docker. The test container is privileged but has its own network:
 ./run-linux.sh
 ```
 
+Container image: `docker build -f dataplane/Dockerfile .` in the repository root; to run it, see [deploy](../deploy/README.md).
+
 Static binary for a router (add the target with `rustup target add` first):
 
 ```bash
@@ -42,7 +44,7 @@ sensord detach          # stops enforcement and removes everything from the kern
 ngfwctl stats --json | stats --reset | flows --csv | features --json
 ```
 
-* Public keys: `<keys>/release/<key_id>.pub` and `<keys>/publisher/<key_id>.pub`, 64 hex digits each.
+* Public keys: `<keys>/release/<key_id>.pub` and `<keys>/publisher/<key_id>.pub`, 64 hex digits each. Without publisher keys, every model is refused.
 * New bundles come from the control plane (below), or by hand: write to a temporary name in `<state>/inbox`, then rename to `*.bundle`. Refused ones become `*.rejected`. Both ways get the same checks.
 * Before the first signed policy: outbound allowed, inbound denied.
 * Stopping `sensord` does **not** stop enforcement. ACLs and blocks stay in the kernel; use `sensord detach` to remove them.
@@ -117,4 +119,3 @@ The kernel copies only the client's first packets (8 for TCP, 6 for QUIC) and DN
 * Destination reputation (needs a signed list from the control plane) and payload entropy. A model that needs them is refused at load. The example manifest in `harness/` uses reputation, so it is still refused.
 * Shadow stage (refused), WASM and ONNX backends, thresholds bounds from the model manifest.
 * nftables backend for routers without eBPF, ACLs on the WAN interface.
-* A container image and wiring into `deploy/docker-compose.yml`.
