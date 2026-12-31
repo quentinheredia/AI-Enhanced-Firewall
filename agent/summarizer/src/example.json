@@ -1,0 +1,17 @@
+{
+  "rule": { "id": "DET-001", "name": "Payload-confirmed threat was not blocked from the start" },
+  "severity": "critical",
+  "window": { "first_seen": "2026-12-29T14:58:40Z", "last_seen": "2026-12-29T15:03:55Z", "occurrences": 2 },
+  "totals": { "flows": 2, "blocked": 0, "destinations": 1, "destination_ports": 1 },
+  "flows": [
+    { "flow_ref": "FLOW_1", "src": "HOST_1", "dst": "REMOTE_1", "dst_port": 443, "protocol": "tcp", "direction": "outbound", "started_at": "2026-12-29T14:58:40Z",
+      "duration_s": 4, "bytes": 2752, "tier1_verdict": "suspicious", "tier1_confidence": 0.71, "dpi_status": "malicious", "enforced": "allowed" },
+    { "flow_ref": "FLOW_2", "src": "HOST_1", "dst": "REMOTE_1", "dst_port": 443, "protocol": "tcp", "direction": "outbound", "started_at": "2026-12-29T14:59:40Z",
+      "duration_s": 4, "bytes": 2760, "tier1_verdict": "suspicious", "tier1_confidence": 0.74, "dpi_status": "malicious", "enforced": "allowed" }
+  ],
+  "untrusted": [
+    { "flow_ref": "FLOW_1", "field": "sni", "token": "DOMAIN_1" },
+    { "flow_ref": "FLOW_1", "field": "dpi_signature", "value": "ET MALWARE Possible C2 Checkin" },
+    { "flow_ref": "FLOW_2", "field": "dpi_signature", "value": "ET MALWARE Possible C2 Checkin" }
+  ]
+}

@@ -143,7 +143,7 @@ The 1 Gbps SLA applies to the Phase 2 x86_64/ARM64 host. A 256 MB MIPS router ma
 | `ml-worker` | **none** (PostgreSQL over a Unix socket) | none | Sample for review, quality metrics, training on request, test on later days, shadow comparison | Metrics are late |
 | `dashboard` | `mgmt`, bound to the management IP; talks to `control-api` only | none | UI | No enforcement impact |
 | `alert-engine` | backplane + egress | none | Deterministic alerting and delivery | Alerts wait in the outbox |
-| `summarizer` | `llm` + egress | none, no DB, no tools | LLM text only | Template text used instead |
+| `summarizer` (optional) | `llm`, its own | API key only, no DB, no tools | LLM text only | Template text used instead |
 
 Not included on purpose: Kafka, Kubernetes, Redis, Prometheus, a service mesh. At about 200 new flows/s (1,000 concurrent, 5 s mean lifetime, by Little's law) batched inserts are comfortably within one PostgreSQL instance.
 
@@ -212,8 +212,8 @@ The sensor checks, in order: size limit → known `key_id` → signature → `se
   ---------------------------------------------------------------------------
   DOCKER BRIDGES:  backplane (internal)  postgres, control-api, alert-engine
                    mgmt                  control-api, dashboard
-                   llm (internal)        alert-engine, summarizer
-                   egress                alert-engine, summarizer
+                   llm                   summarizer (alert-engine asks it over a Unix socket)
+                   egress                alert-engine
   NO NETWORK:      signer, dpi-worker, ml-worker (Unix socket of postgres)
 ```
 

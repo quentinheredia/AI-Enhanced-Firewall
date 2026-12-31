@@ -37,6 +37,7 @@ except OSError: sys.exit(1)
 """
 failures = []
 posted = []     # what the stand-in for a Teams webhook received
+asked = []      # and the one for the Claude API
 
 
 def sh(command, check=True, timeout=120):
@@ -97,9 +98,24 @@ def network():
     sh("ip addr add 192.0.2.10/32 dev lo")
 
 
+SUMMARY = {"headline": "HOST_1 sends data that matches a test signature", "summary": "HOST_1 contacted REMOTE_1.", "correlations": [],
+           "suggested_checks": ["Find the program on HOST_1."], "unknowns": [], "injection_suspected": False}
+
+
 class Webhook(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        posted.append((self.path, self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path.startswith("/v1/messages"):
+            asked.append(body)
+            reply = json.dumps({"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "stop_reason": "end_turn", "stop_sequence": None,
+                                "content": [{"type": "text", "text": json.dumps(SUMMARY)}], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+            return
+        posted.append((self.path, body))
         self.send_response(202)
         self.end_headers()
 
@@ -116,9 +132,10 @@ def webhook():
     tls.load_cert_chain("/work/hook.pem", "/work/hook.key")
     server.socket = tls.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=http.server.ThreadingHTTPServer(("192.0.2.10", 9080), Webhook).serve_forever, daemon=True).start()
     open(f"{DEPLOY}/secrets/alert_destinations", "w").write("targets: { soc-oncall-teams: 'https://192.0.2.10:9443/oncall', sec-lead: 'https://192.0.2.10:9443/lead' }")
     open(f"{DEPLOY}/docker-compose.override.yml", "w").write(
-        "services: { alert-engine: { volumes: ['./root-ca/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro'] } }")
+        "services: { alert-engine: { volumes: ['./root-ca/ca.pem:/etc/ssl/certs/ca-certificates.crt:ro'] }, summarizer: { environment: { ANTHROPIC_BASE_URL: 'http://192.0.2.10:9080' } } }")
 
 
 def main():
@@ -142,7 +159,7 @@ def main():
     sh(documented("start"), timeout=170)
     ok(True, f"the documented start commands work ({time.time() - start:.0f} s with setup)")
     running = lambda: {c["Service"]: (c["State"], c["Health"], c["RunningFor"]) for c in map(json.loads, sh("docker compose ps -a --format json").splitlines())}
-    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker"}, "the eight services that exist run")
+    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker"}, "the eight services run, and the optional one does not")
     restarts = lambda: sh("docker inspect -f '{{.Name}} {{.RestartCount}}' $(docker compose ps -aq)")
     ok(re.findall(r" [1-9]", restarts()) == [], "none of them needed a restart")
 
@@ -227,6 +244,18 @@ def main():
     held.kill()
     ok(stats()["telemetry"]["lost"] == 0, "no flow report was lost")
 
+    # AI-written summaries, which are off until somebody wants them.
+    ok(not asked, "nothing has been sent to the Claude API")
+    sh("umask 077 && echo sk-test > secrets/llm_api_key")
+    ok("written by claude-opus-5-6" in sh(documented("summaries")), "the documented commands turn on summaries")
+    sh("ip -n srv addr add 10.2.0.3/24 dev eth0")
+    start = time.time()
+    ok(wait_for(lambda: talk(8443, "EVIL-MARKER", host="10.2.0.3") and told("Payload-confirmed threat", "10.2.0.3"), 50), "the next alert is sent as before")
+    ok(wait_for(lambda: told("10.1.0.2 sends data that matches", "text written by AI", "10.2.0.3"), 40), f"its summary follows ({time.time() - start:.0f} s)")
+    ok(len(asked) > 1 and "10.1.0.2" not in asked[-1] and "10.2.0.3" not in asked[-1] and "stack test" in asked[-1], "the request had the signature, but no address")
+    joined = lambda service: set(json.loads(sh(f"docker inspect -f '{{{{json .NetworkSettings.Networks}}}}' $(docker compose ps -q {service})")))
+    ok(joined("summarizer") == {"ngfw_llm"} and not any("ngfw_llm" in joined(s) for s in ("postgres", "control-api", "alert-engine")), "the summarizer shares no network with another service")
+
     # Model quality. The blocks above are moved to several past hours, and after the review four days back.
     sql("""DO $$ DECLARE d date; BEGIN
         FOR d IN SELECT generate_series((now() AT TIME ZONE 'UTC')::date - 5, (now() AT TIME ZONE 'UTC')::date - 2, interval '1 day')::date LOOP
@@ -273,7 +302,7 @@ def main():
     ok(listening == {"127.0.0.1:8443", "192.0.2.10:8443"}, "only port 8443 is published, on two addresses")
 
     # Failures.
-    sh("docker compose stop control-api postgres signer suricata alert-engine dpi-worker ml-worker")
+    sh("docker compose stop control-api postgres signer suricata alert-engine dpi-worker ml-worker summarizer")
     ok(talk() and not talk(25), "with everything but sensord stopped, traffic flows and rules hold")
     start = time.time()
     sh("docker compose stop sensord")
@@ -297,7 +326,7 @@ try:
 except (RuntimeError, subprocess.TimeoutExpired) as e:
     ok(False, str(e))
 if failures:
-    for service in ("postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker", "sensord", "suricata"):
+    for service in ("postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker", "summarizer", "sensord", "suricata"):
         print(f"--- {service}\n" + sh(f"docker compose logs --no-color --no-log-prefix --tail 25 {service} 2>&1", check=False))
 print(f"\n{len(failures)} failed" if failures else "\nall passed")
 os._exit(bool(failures))

@@ -28,7 +28,9 @@ struct Parts<'a> {
     headline: &'a str,
     summary: &'a str,
     facts: Vec<(&'a str, &'a str)>,
-    check: Option<&'a str>,
+    /// What an AI-written text adds: a caution, relations between flows, and what is unknown.
+    notes: Vec<String>,
+    checks: String,
     link: Option<&'a str>,
     footer: String,
 }
@@ -51,6 +53,13 @@ fn parts(p: &Value) -> Parts<'_> {
             key.get(..8).unwrap_or_default()
         )
     };
+    let ai = p["content"]["source"] == "llm";
+    let footer = footer
+        + if ai {
+            " | text written by AI, facts by rules"
+        } else {
+            ""
+        };
     let facts = p["facts"].as_array().into_iter().flatten();
     Parts {
         severity: p["alert"]["severity"].as_str().unwrap_or_default().to_uppercase(),
@@ -59,10 +68,75 @@ fn parts(p: &Value) -> Parts<'_> {
         facts: facts
             .filter_map(|f| Some((f[0].as_str()?, f[1].as_str()?)))
             .collect(),
-        check: p["content"]["suggested_checks"][0].as_str(),
+        notes: notes(p),
+        checks: match &strings(&p["content"]["suggested_checks"])[..] {
+            [] => String::new(),
+            [one] => format!("Check first: {one}"),
+            several => format!("Check first:\n{}", numbered(several)),
+        },
         link: p["links"]["dashboard"].as_str(),
         footer,
     }
+}
+
+fn strings(list: &Value) -> Vec<&str> {
+    let items = list.as_array().into_iter().flatten();
+    items.filter_map(Value::as_str).collect()
+}
+
+fn numbered(items: &[&str]) -> String {
+    let lines: Vec<_> = (1..).zip(items).map(|(n, item)| format!("{n}. {item}")).collect();
+    lines.join("\n")
+}
+
+fn notes(p: &Value) -> Vec<String> {
+    let content = &p["content"];
+    let mut notes = Vec::new();
+    if content["injection_suspected"] == true {
+        notes.push(
+            "Caution: a captured value looks like an attempt to influence this text. Rely on the facts."
+                .into(),
+        );
+    }
+    let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let related: Vec<_> = (list(&content["correlations"]).iter())
+        .map(|c| {
+            let flows = strings(&c["flow_refs"]).join(", ");
+            format!(
+                "{} ({flows}; confidence: {})",
+                text(&c["statement"]),
+                text(&c["confidence"])
+            )
+        })
+        .collect();
+    if !related.is_empty() {
+        notes.push(format!("Related: {}", related.join("\n")));
+    }
+    let flows: Vec<_> = (list(&p["evidence"]).iter())
+        .map(|e| {
+            let verdict = e["tier1_verdict"].as_str().unwrap_or("no verdict");
+            let name = e["domain_defanged"].as_str().map(|d| format!(" ({d})"));
+            format!(
+                "{}: {} -> {}{} {}, Tier 1: {verdict}, DPI: {}, {}",
+                text(&e["flow_ref"]),
+                text(&e["src"]),
+                text(&e["dst"]),
+                name.unwrap_or_default(),
+                text(&e["protocol"]),
+                text(&e["dpi_status"]),
+                text(&e["enforced"])
+            )
+        })
+        .collect();
+    if !flows.is_empty() {
+        notes.push(flows.join("\n"));
+    }
+    let unknown = strings(&content["unknowns"]);
+    if !unknown.is_empty() {
+        notes.push(format!("Not known: {}", unknown.join("\n")));
+    }
+    notes
 }
 
 impl Parts<'_> {
@@ -98,10 +172,13 @@ pub fn slack(channel: &str, payload: &Value) -> Value {
         json!({ "type": "header", "text": plain(cut(&p.title(), 150)) }),
         section(p.summary),
     ];
+    blocks.extend(p.notes.iter().map(|n| section(n)));
     if !p.facts.is_empty() {
         blocks.push(section(&p.facts()));
     }
-    blocks.extend(p.check.map(|c| section(&format!("Check first: {c}"))));
+    if !p.checks.is_empty() {
+        blocks.push(section(&p.checks));
+    }
     if let Some(link) = p.link {
         blocks.push(json!({ "type": "actions", "elements": [
             { "type": "button", "text": plain("Open alert".into()), "url": link }
@@ -147,6 +224,10 @@ pub fn teams(payload: &Value) -> Value {
         json!({ "type": "TextBlock", "size": "Large", "weight": "Bolder", "color": color, "wrap": true, "text": escape(&p.title()) }),
         json!({ "type": "TextBlock", "wrap": true, "text": escape(p.summary) }),
     ];
+    // Only an empty line starts a new line here.
+    let paragraph =
+        |text: &str| json!({ "type": "TextBlock", "wrap": true, "text": escape(text).replace('\n', "\n\n") });
+    body.extend(p.notes.iter().map(|n| paragraph(n)));
     if !p.facts.is_empty() {
         let facts = p
             .facts
@@ -154,8 +235,8 @@ pub fn teams(payload: &Value) -> Value {
             .map(|(k, v)| json!({ "title": escape(k), "value": escape(v) }));
         body.push(json!({ "type": "FactSet", "facts": facts.collect::<Vec<_>>() }));
     }
-    if let Some(c) = p.check {
-        body.push(json!({ "type": "TextBlock", "wrap": true, "text": escape(&format!("Check first: {c}")) }));
+    if !p.checks.is_empty() {
+        body.push(paragraph(&p.checks));
     }
     body.push(json!({ "type": "TextBlock", "isSubtle": true, "size": "Small", "wrap": true, "text": escape(&p.footer) }));
     let actions: Vec<_> = p
@@ -182,8 +263,8 @@ pub fn teams(payload: &Value) -> Value {
 pub fn email(payload: &Value) -> (String, String) {
     let p = parts(payload);
     let mut sections = vec![p.summary.to_owned()];
-    sections.push(p.facts());
-    sections.extend(p.check.map(|c| format!("Check first: {c}")));
+    sections.extend(p.notes.iter().cloned());
+    sections.extend([p.facts(), p.checks.clone()]);
     sections.extend(p.link.map(Into::into));
     sections.push(format!("-- \n{}", p.footer));
     sections.retain(|s| !s.is_empty());

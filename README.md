@@ -19,7 +19,7 @@ The data plane works in a lab but is incomplete; its README lists what is missin
 SQL, on an empty scratch database (PostgreSQL 16+). The tests roll back, but the schema files create roles for the whole server:
 
 ```bash
-createdb ngfw_test && psql -v ON_ERROR_STOP=1 -d ngfw_test -f db/schema.sql -f db/alerting.sql -f db/model_harness.sql -f db/signing.sql -f db/enrolment.sql -f db/alert_engine.sql -f db/telemetry.sql -f db/wazuh.sql -f db/ml.sql -f db/training.sql -f db/test_schema.sql -f db/test_alerting.sql -f db/test_model_harness.sql
+createdb ngfw_test && psql -v ON_ERROR_STOP=1 -d ngfw_test -f db/schema.sql -f db/alerting.sql -f db/model_harness.sql -f db/signing.sql -f db/enrolment.sql -f db/alert_engine.sql -f db/telemetry.sql -f db/wazuh.sql -f db/ml.sql -f db/training.sql -f db/summaries.sql -f db/test_schema.sql -f db/test_alerting.sql -f db/test_model_harness.sql
 ```
 
 Tree evaluator:

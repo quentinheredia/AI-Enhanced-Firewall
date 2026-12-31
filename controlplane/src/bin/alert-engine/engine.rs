@@ -4,6 +4,7 @@
 use crate::message::clean;
 use crate::rules::{Channel, Role, Rule, Rules, Severity, BROKEN_RULE};
 use crate::send::{Destinations, Outcome, Sender};
+use crate::summary::{defang, Summaries};
 use control_api::{describe, log, Res};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub struct Engine {
     pub rules: Rules,
     pub sender: Sender,
     pub dashboard: Option<String>,
+    pub summaries: Option<Summaries>,
 }
 
 /// One matching row, ready to be recorded.
@@ -45,6 +47,10 @@ impl Engine {
             let checked = client.prepare(&query(rule)).await;
             checked.map_err(|e| format!("rule {}: {}", rule.id, describe(&e)))?;
         }
+        client
+            .prepare("SELECT FROM agent.v_flows, alerting.summaries")
+            .await
+            .map_err(|e| format!("db/summaries.sql has not been applied: {}", describe(&e)))?;
         let d = &self.rules.digest;
         client
             .query_one(
@@ -153,6 +159,13 @@ impl Engine {
             }
         }
         facts.truncate(20);
+        let mut context =
+            json!({ "title": format!("{}: {subject}", rule.name), "check": rule.check, "facts": facts });
+        // What a summary would be about.
+        let address = |names: [&str; 2]| names.into_iter().find_map(|n| data[n].as_str());
+        if let Some(host) = address(["src_ip", "host_ip"]) {
+            context["hosts"] = json!([host, address(["dst_ip", "remote_ip"])]);
+        }
         let dedup = format!("{}:{}", rule.id, values.join(":"));
         Ok(Finding {
             rule_id: &rule.id,
@@ -172,7 +185,7 @@ impl Engine {
                 dedup
             },
             group: clean(&group, 64),
-            context: json!({ "title": format!("{}: {subject}", rule.name), "check": rule.check, "facts": facts }),
+            context,
         })
     }
 
@@ -219,6 +232,9 @@ impl Engine {
             let summary = alert.summary();
             for (role, channel) in self.rules.messages(f.rule, alert.severity, self.to()) {
                 self.enqueue(&t, &alert, phase, role, channel, &summary).await?;
+            }
+            if !alert.context["hosts"].is_null() {
+                self.hold(&t, alert.id, alert.seq).await?;
             }
             log(
                 "info",
@@ -291,7 +307,7 @@ impl Engine {
             .await
     }
 
-    async fn queue(
+    pub async fn queue(
         &self,
         t: &Transaction<'_>,
         alert: Option<Uuid>,
@@ -395,6 +411,19 @@ impl Engine {
             }
             if held_back > 0 {
                 summary += &format!(" {held_back} message(s) to you were held back by the hourly limit.");
+            }
+            let (asked, unusable): (i64, i64) = {
+                let r = t
+                    .query_one(
+                        "SELECT count(*), count(*) FILTER (WHERE status IN ('rejected', 'failed')) FROM alerting.summaries
+                         WHERE requested_at > $1::text::timestamptz",
+                        &[&since],
+                    )
+                    .await?;
+                (r.get(0), r.get(1))
+            };
+            if unusable > 0 {
+                summary += &format!(" {unusable} of {asked} AI summaries could not be used.");
             }
             let mut payload = payload("digest", day, &now, &headline, &summary);
             payload["facts"] = facts.into();
@@ -535,7 +564,7 @@ impl Engine {
 }
 
 /// Runs futures at the same time on this task.
-async fn join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+pub async fn join_all<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut running: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
     std::future::poll_fn(|cx| {
         let mut waiting = false;
@@ -642,11 +671,10 @@ pub fn test_payload() -> Value {
 
 /// A captured value for display. Names from traffic must not become links.
 fn show(column: &str, value: &str) -> String {
-    let value = clean(value, 200);
     if column == "sni" {
-        value.replace('.', "[.]")
+        defang(value)
     } else {
-        value
+        clean(value, 200)
     }
 }
 

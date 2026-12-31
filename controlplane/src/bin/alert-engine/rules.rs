@@ -196,6 +196,25 @@ pub struct Rules {
     rate_limits: RateLimits,
     pub digest: Digest,
     pub delivery: Delivery,
+    #[serde(default)]
+    pub summaries: SummaryRules,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryRules {
+    #[serde(deserialize_with = "duration")]
+    pub hold: Duration,
+    pub daily_limit: i64,
+}
+
+impl Default for SummaryRules {
+    fn default() -> Self {
+        Self {
+            hold: Duration::from_secs(30),
+            daily_limit: 400,
+        }
+    }
 }
 
 impl Rules {
@@ -217,6 +236,9 @@ impl Rules {
         }
         if self.rate_limits.critical < 1 || self.rate_limits.other < 1 {
             return Err("rate limits must be at least 1".into());
+        }
+        if !(5..=120).contains(&self.summaries.hold.as_secs()) || self.summaries.daily_limit < 0 {
+            return Err("summaries: hold must be between 5s and 2m, and daily_limit not negative".into());
         }
         let mut ids = HashSet::new();
         for r in &self.rules {
@@ -381,6 +403,7 @@ mod tests {
             ),
             ("high: 4h", "high: 4 hours", "not a time"),
             ("check: Assign", "chek: Assign", "chek"),
+            ("hold: 30s", "hold: 1s", "between"),
             (
                 "  high:     { security_engineer: [slack] }\n",
                 "",

@@ -1,5 +1,5 @@
 # Phase 2 baseline: both planes on one dedicated Linux host (kernel >= 6.6).
-# Setup: deploy/README.md. Services in the profile "planned" are designed but not written yet.
+# Setup: deploy/README.md. The profile "ai" adds AI-written summaries; "onnx" is not written yet.
 
 name: ngfw
 
@@ -116,7 +116,8 @@ services:
       - ../db/wazuh.sql:/docker-entrypoint-initdb.d/008_wazuh.sql:ro
       - ../db/ml.sql:/docker-entrypoint-initdb.d/009_ml.sql:ro
       - ../db/training.sql:/docker-entrypoint-initdb.d/010_training.sql:ro
-      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/011_passwords.sh:ro
+      - ../db/summaries.sql:/docker-entrypoint-initdb.d/011_summaries.sql:ro
+      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/012_passwords.sh:ro
     networks: [backplane]
     secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password, alert_db_password, dpi_db_password, ml_db_password]
     healthcheck:
@@ -208,30 +209,33 @@ services:
     <<: *hardened
     image: ngfw/alert-engine:${NGFW_VERSION:-dev}
     build: { context: .., dockerfile: controlplane/Dockerfile, target: alert-engine }
-    command: [run, --rules, /etc/ngfw/rules.yaml, --destinations, /run/secrets/alert_destinations]
+    command: [run, --rules, /etc/ngfw/rules.yaml, --destinations, /run/secrets/alert_destinations, --summarizer, /run/summarizer/socket]
     environment:
       DATABASE_URL: postgresql://ngfw_alert@postgres/ngfw
       DATABASE_PASSWORD_FILE: /run/secrets/alert_db_password
     networks: [backplane, egress]
-    volumes: ["../agent/rules.yaml:/etc/ngfw/rules.yaml:ro"]
+    volumes:
+      - ../agent/rules.yaml:/etc/ngfw/rules.yaml:ro
+      - summaries:/run/summarizer
     secrets: [alert_db_password, alert_destinations]
     depends_on:
       postgres: { condition: service_healthy }
 
   summarizer:
     <<: *hardened
-    profiles: [planned]
+    profiles: [ai]
     image: ngfw/summarizer:${NGFW_VERSION:-dev}
-    # Not on backplane: it cannot reach PostgreSQL, control-api or the signer.
-    networks: [llm, egress]
-    volumes:
-      - ../agent/system_prompt.md:/etc/ngfw/system_prompt.md:ro
-      - ../agent/llm_output.schema.json:/etc/ngfw/llm_output.schema.json:ro
+    build: { context: ../agent, dockerfile: summarizer/Dockerfile }
+    command: [run, --key-file, /run/secrets/llm_api_key, --socket, /run/summarizer/socket, --model, "${SUMMARY_MODEL:-claude-opus-5-6}"]
+    # A network of its own: it cannot reach PostgreSQL or any other service. alert-engine asks
+    # it over a socket in the shared volume.
+    networks: [llm]
+    volumes: ["summaries:/run/summarizer"]
     secrets: [llm_api_key]
 
 networks:
   backplane: { internal: true }
-  llm: { internal: true }
+  llm: {}
   mgmt: {}
   egress: {}
 
@@ -241,6 +245,7 @@ volumes:
   eve:
   sensor-state:
   model-ipc:
+  summaries:
 
 secrets:
   pg_superuser_password: { file: ./secrets/pg_superuser_password }

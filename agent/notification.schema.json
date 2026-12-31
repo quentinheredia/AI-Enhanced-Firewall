@@ -87,8 +87,8 @@
           "dst": { "type": "string", "maxLength": 64 },
           "domain_defanged": { "type": ["string", "null"], "maxLength": 300 },
           "protocol": { "enum": ["tcp", "udp", "icmp", "other"] },
-          "tier1_verdict": { "enum": ["benign", "suspicious", "malicious"] },
-          "tier1_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "tier1_verdict": { "enum": ["benign", "suspicious", "malicious", null] },
+          "tier1_confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
           "dpi_status": { "enum": ["pending", "running", "clean", "malicious", "inconclusive", "shed", "failed", "not_requested"] },
           "enforced": { "enum": ["allowed", "blocked"] }
         }

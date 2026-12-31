@@ -12,7 +12,7 @@
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql`, `db/wazuh.sql`, `db/ml.sql` and `db/training.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert`, `ngfw_dpi` and `ngfw_ml` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last seven files that are missing. **Apply `db/training.sql` before you start the new `control-api`,** or it stores no features.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql`, `db/wazuh.sql`, `db/ml.sql`, `db/training.sql` and `db/summaries.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert`, `ngfw_dpi` and `ngfw_ml` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last eight files that are missing. **Apply `db/training.sql` before you start the new `control-api`,** or it stores no features.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -123,6 +123,7 @@ control-api ack --by jane 7d9f1c52
 * **The daily digest comes even if nothing happened.** If it is missing, alerting is broken: nothing else reports a stopped engine or database.
 * Alerts resolve by themselves after some hours without a new event. Nobody is told that a problem has ended.
 * Messages contain internal addresses and sensor names, which Slack, Teams and your mail provider can then read.
+* With `--summarizer SOCKET`, [AI-written texts](../deploy/README.md#ai-written-summaries) for alerts about flows are used if `summarizer run` listens there. Critical alerts never wait for them, others at most 30 s.
 * A crash during delivery can produce one duplicate, with the same message number.
 
 **Which rules can fire today:** `SYS-001` (bundle rejected), `SYS-002` (model stopped by its circuit breaker), `SYS-003` (sensor silent), `SYS-004` (DPI not inspecting), `SYS-005` (certificate expiring), and `SYS-000`, which reports a rule that fails. Of the detections:
@@ -325,8 +326,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 cargo test && ./run-linux.sh
 ```
 
-`run-linux.sh` runs the SQL tests, all five programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
+`run-linux.sh` runs the SQL tests, all programs, PostgreSQL, stand-ins for the Claude API, Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
 
 ## Not built yet
 
-AI-written summaries for alerts, canary releases, training on data from outside such as recorded attacks, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.
+Canary releases, training on data from outside such as recorded attacks, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.

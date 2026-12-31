@@ -8,6 +8,7 @@ mod engine;
 mod message;
 mod rules;
 mod send;
+mod summary;
 
 use control_api::{check_private, config, connect, describe, log, Options, Res};
 use engine::Engine;
@@ -15,13 +16,17 @@ use rules::{Channel, Role, Rules};
 use send::{Destinations, Outcome, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+use summary::Summaries;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
 const USAGE: &str = "usage:
   alert-engine run  --rules YAML --destinations YAML [--ca PEM] [--dashboard https://HOST]
+                    [--summarizer SOCKET]
   alert-engine test --rules YAML --destinations YAML [--ca PEM]
 
+--summarizer is the socket of the summarizer, which writes texts for alerts about flows. While it
+does not exist, alerts are sent without them.
 test sends one message to every configured destination and needs no database.
 DATABASE_URL says where PostgreSQL is; DATABASE_PASSWORD_FILE may hold the password. Role: ngfw_alert.";
 
@@ -52,10 +57,16 @@ fn load(o: &Options) -> Res<Engine> {
         return Err("--dashboard needs an https URL".into());
     }
     let sender = Sender::new(destinations, o.get_or("ca", "/etc/ssl/certs/ca-certificates.crt"))?;
+    let summaries = o.find("summarizer").map(|socket| Summaries {
+        socket: socket.into(),
+        hold: rules.summaries.hold,
+        daily_limit: rules.summaries.daily_limit,
+    });
     Ok(Engine {
         rules,
         sender,
         dashboard,
+        summaries,
     })
 }
 
@@ -80,11 +91,25 @@ async fn run(o: &Options) -> Res<()> {
         }
     });
     // Apart from the evaluation, so that a slow mail server delays no alert.
-    let delivering = repeat("delivery", stopping, config, move |mut client| {
+    let delivering = repeat("delivery", stopping.clone(), config.clone(), {
+        let engine = engine.clone();
+        move |mut client| {
+            let engine = engine.clone();
+            async move {
+                loop {
+                    if !engine.deliver(&mut client).await? {
+                        tokio::time::sleep(OUTBOX_PAUSE).await;
+                    }
+                }
+            }
+        }
+    });
+    // Apart from both, because the summarizer can take half a minute.
+    let summarizing = repeat("summaries", stopping, config, move |mut client| {
         let engine = engine.clone();
         async move {
             loop {
-                if !engine.deliver(&mut client).await? {
+                if !engine.summarize(&mut client).await? {
                     tokio::time::sleep(OUTBOX_PAUSE).await;
                 }
             }
@@ -95,7 +120,7 @@ async fn run(o: &Options) -> Res<()> {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
         stop.send_replace(true);
     });
-    tokio::join!(evaluating, delivering);
+    tokio::join!(evaluating, delivering, summarizing);
     Ok(())
 }
 
@@ -158,7 +183,7 @@ async fn test(o: &Options) -> Res<()> {
 async fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
-    let result = match Options::parse(args, &["rules", "destinations", "ca", "dashboard"]) {
+    let result = match Options::parse(args, &["rules", "destinations", "ca", "dashboard", "summarizer"]) {
         Ok(o) if command == "run" => run(&o).await,
         Ok(o) if command == "test" => test(&o).await,
         Ok(_) => Err(USAGE.into()),

@@ -152,7 +152,7 @@ def database():
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
     sh(f"psql -qX -h {WORK}/sock -U postgres -d postgres -c 'CREATE DATABASE ngfw'")
-    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "ml", "training", "test_alerting"):
+    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "ml", "training", "summaries", "test_alerting"):
         sh(f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres -d ngfw -f {REPO}/db/{f}.sql")
     for role in ("api", "alert"):
         sql(f"ALTER ROLE ngfw_{role} PASSWORD '{role}-test'")
@@ -390,7 +390,8 @@ def flood():
     sql("UPDATE alerting.outbox SET (payload, idempotency_key) = (jsonb_set(payload, '{seq}', '20200101'), encode(sha256(idempotency_key::bytea), 'hex')) WHERE phase = 'digest'")  # as if it were from another day
     ok(wait_for(lambda: len(about("Daily digest: 10")) == 2), "the digest lists them")
     m = next(m for m in received if m[1] == "oncall@home.example" and "Daily digest: 10" in subject(m))
-    ok("held back by the hourly limit" in text(m) and "50 most severe" in text(m) and "CRITICAL: " in text(m), "and says how many messages were held back")
+    complete = "held back by the hourly limit" in text(m) and "50 most severe" in text(m) and "CRITICAL: " in text(m)
+    ok(complete, "and says how many messages were held back" + ("" if complete else f": {subject(m)}: {text(m)[:700]}"))
 
 
 def stored():

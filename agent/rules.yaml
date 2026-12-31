@@ -1,5 +1,5 @@
 # Deterministic alerting policy. Loaded by alert-engine at startup; a file that fails
-# validation stops the engine. The LLM never sees or influences this file.
+# validation stops the engine. The LLM cannot influence anything in it.
 version: 1
 evaluation_interval: 15s
 
@@ -123,6 +123,12 @@ dedup:
   # rises, or once per window while it is still happening.
   renotify_after: { critical: 1h, high: 4h, medium: 24h, low: 24h }
   auto_resolve_after_quiet: { critical: 24h, high: 12h, medium: 6h, low: 6h }
+
+# Only if the summarizer runs. Alerts about flows get a text written by an LLM. Critical ones
+# are sent at once and the text follows; others wait for it, but not longer than `hold`.
+summaries:
+  hold: 30s
+  daily_limit: 400  # requests in 24 hours, which bounds the cost
 
 rate_limits:        # messages per rolling hour, per role and channel
   critical: 20      # separate budget: noise from lower levels cannot use it up
