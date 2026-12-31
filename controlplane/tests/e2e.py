@@ -69,7 +69,7 @@ def database():
     sh(f"mkdir -p {WORK}/pg {WORK}/sock && chown postgres {WORK}/pg {WORK}/sock")
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
-    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh"))
+    schema = " ".join(f"-f {REPO}/db/{f}.sql" for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "ml"))
     tests = " ".join(f"-f {REPO}/db/test_{f}.sql" for f in ("schema", "alerting", "model_harness"))
     psql = f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres"
     sh(f"{psql} -d postgres -c 'CREATE DATABASE ngfw' -c 'CREATE DATABASE scratch'")
@@ -196,8 +196,8 @@ def access():
     ok(Peer("probe").poll()[0] == 204, "a registered sensor is answered")
     ok(Peer("unregistered").poll()[0] == 403, "a certificate from our CA that nobody registered gets 403")
     ok(Peer("unregistered").report(event())[0] == 403, "and cannot store events")
-    anonymous = Peer(None)
-    ok(anonymous.poll()[0] == 401 and anonymous.report(event())[0] == 401 and anonymous.ask("POST", "/v1/renew", "{}")[0] == 401, "no client certificate: 401")
+    # A connection each: the server may close one after refusing it unread.
+    ok(Peer(None).poll()[0] == 401 and Peer(None).report(event())[0] == 401 and Peer(None).ask("POST", "/v1/renew", "{}")[0] == 401, "no client certificate: 401")
     ok(refused_at_connect("stranger"), "certificate from another CA: refused")
     ok(refused_at_connect("server"), "server certificate used as a client: refused")
     ok(refused_at_connect("nameless"), "certificate without a sensor name: refused")

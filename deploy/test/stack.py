@@ -142,7 +142,7 @@ def main():
     sh(documented("start"), timeout=170)
     ok(True, f"the documented start commands work ({time.time() - start:.0f} s with setup)")
     running = lambda: {c["Service"]: (c["State"], c["Health"], c["RunningFor"]) for c in map(json.loads, sh("docker compose ps -a --format json").splitlines())}
-    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine", "dpi-worker"}, "the seven services that exist run")
+    ok(set(running()) == {"sensord", "suricata", "postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker"}, "the eight services that exist run")
     restarts = lambda: sh("docker inspect -f '{{.Name}} {{.RestartCount}}' $(docker compose ps -aq)")
     ok(re.findall(r" [1-9]", restarts()) == [], "none of them needed a restart")
 
@@ -193,6 +193,8 @@ def main():
     ok(alerts and alerts[0]["src_ip"] == "10.1.0.2" and "community_id" in alerts[0], "with the right addresses and a community ID")
     ok(sh("docker compose exec -T suricata sh -c 'grep ^Uid: /proc/1/status'").split()[1] != "0", "and does not run as root")
 
+    sh("docker compose run --rm -T admin cover --by jane 10.1.0.0/24")
+
     # Detections, from packets to somebody's screen.
     told = lambda *words: [body for path, body in posted if all(w in body for w in words)]
     start = time.time()
@@ -225,14 +227,31 @@ def main():
     held.kill()
     ok(stats()["telemetry"]["lost"] == 0, "no flow report was lost")
 
+    # Model quality. The blocks above are moved to several past hours, and after the review four days back.
+    sql("""DO $$ DECLARE d date; BEGIN
+        FOR d IN SELECT generate_series((now() AT TIME ZONE 'UTC')::date - 5, (now() AT TIME ZONE 'UTC')::date - 2, interval '1 day')::date LOOP
+          EXECUTE format('CREATE TABLE IF NOT EXISTS ngfw.%I PARTITION OF ngfw.flow_decisions FOR VALUES FROM (%L) TO (%L)', 'flow_decisions_' || to_char(d, 'YYYYMMDD'), d || ' 00:00+00', (d + 1) || ' 00:00+00');
+        END LOOP; END $$;
+        UPDATE ngfw.flow_decisions SET flow_started_at = flow_started_at - (3 + src_port / 2 % 10) * interval '1 hour' WHERE dst_port = 4444 AND flow_ended_at IS NOT NULL;
+        DELETE FROM ngfw.ml_hours""")   # these hours were empty until now
+    sh("docker compose restart ml-worker")
+    review = lambda: re.findall("^([0-9a-f]{8})  .*:4444", sh("docker compose run --rm -T admin review"), re.M)
+    ok(wait_for(lambda: len(review()) >= 30, 30), "ml-worker picks blocked connections, and people can list them")
+    ok("labelled" in sh(f"docker compose run --rm -T admin label --by jane --as harmless {','.join(review())}") and not review(), "a person calls them harmless")
+    sql("""UPDATE ngfw.flow_decisions SET flow_started_at = flow_started_at - interval '74 hours' WHERE review_sampled;
+           UPDATE ngfw.flow_labels SET flow_started_at = flow_started_at - interval '74 hours' WHERE source = 'hitl';
+           DELETE FROM ngfw.ml_hours""")
+    sh("docker compose restart ml-worker")
+    ok(wait_for(lambda: told("Block false-positive rate", "m1"), 60), "MOD-001: people hear that the model blocks too much")
+
     # Isolation.
     networks = lambda service: sh(f"docker inspect -f '{{{{.HostConfig.NetworkMode}}}}' $(docker compose ps -q {service})")
-    ok(networks("signer") == networks("dpi-worker") == "none", "the signer and dpi-worker have no network")
+    ok(networks("signer") == networks("dpi-worker") == networks("ml-worker") == "none", "the signer, dpi-worker and ml-worker have no network")
     listening = {line.split()[3] for line in sh("ss -Htln '( sport = :8443 or sport = :5432 )'").splitlines()}
     ok(listening == {"127.0.0.1:8443", "192.0.2.10:8443"}, "only port 8443 is published, on two addresses")
 
     # Failures.
-    sh("docker compose stop control-api postgres signer suricata alert-engine dpi-worker")
+    sh("docker compose stop control-api postgres signer suricata alert-engine dpi-worker ml-worker")
     ok(talk() and not talk(25), "with everything but sensord stopped, traffic flows and rules hold")
     start = time.time()
     sh("docker compose stop sensord")
@@ -256,7 +275,7 @@ try:
 except (RuntimeError, subprocess.TimeoutExpired) as e:
     ok(False, str(e))
 if failures:
-    for service in ("postgres", "control-api", "signer", "alert-engine", "dpi-worker", "sensord", "suricata"):
+    for service in ("postgres", "control-api", "signer", "alert-engine", "dpi-worker", "ml-worker", "sensord", "suricata"):
         print(f"--- {service}\n" + sh(f"docker compose logs --no-color --no-log-prefix --tail 25 {service} 2>&1", check=False))
 print(f"\n{len(failures)} failed" if failures else "\nall passed")
 os._exit(bool(failures))

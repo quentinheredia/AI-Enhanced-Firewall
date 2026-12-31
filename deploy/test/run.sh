@@ -12,7 +12,7 @@ trap '[[ -n ${KEEP:-} ]] || docker rm -f $host >/dev/null 2>&1 || true' EXIT
 docker run -d --privileged --name $host -v $host:/var/lib/docker -v "$PWD/..:/src:ro" \
   -v ngfw-target2:/dev-tools:ro $host >/dev/null
 for _ in $(seq 60); do docker exec $host docker info >/dev/null 2>&1 && break; sleep 0.5; done
-docker save ngfw/sensord:dev ngfw/control-api:dev ngfw/signer:dev ngfw/alert-engine:dev ngfw/dpi-worker:dev | docker exec -i $host docker load -q
+docker save ngfw/sensord:dev ngfw/control-api:dev ngfw/signer:dev ngfw/alert-engine:dev ngfw/dpi-worker:dev ngfw/ml-worker:dev | docker exec -i $host docker load -q
 for image in postgres:17 jasonish/suricata:8.0; do
   docker exec $host docker image inspect $image >/dev/null 2>&1 || docker save $image | docker exec -i $host docker load -q
 done

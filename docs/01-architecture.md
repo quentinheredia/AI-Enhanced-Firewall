@@ -140,7 +140,7 @@ The 1 Gbps SLA applies to the Phase 2 x86_64/ARM64 host. A 256 MB MIPS router ma
 | `control-api` | backplane + `mgmt`, publishes 8443 | none | Sensor API, webhooks, dashboard API, correlation | Sensors run on last-known-good |
 | `signer` | **none** (PostgreSQL over a Unix socket) | none, sole holder of the signing key | Signs ACLs and approved models | No new bundles; nothing else changes |
 | `postgres` | backplane | none | State, queue, metrics | Telemetry buffered, then drop-oldest |
-| `ml-worker` | backplane | none | Batch training, golden and shadow evaluation | Retraining pauses |
+| `ml-worker` | **none** (PostgreSQL over a Unix socket) | none | Sample for review, quality metrics. Planned: batch training, golden and shadow evaluation | Metrics are late |
 | `dashboard` | `mgmt`, bound to the management IP; talks to `control-api` only | none | UI | No enforcement impact |
 | `alert-engine` | backplane + egress | none | Deterministic alerting and delivery | Alerts wait in the outbox |
 | `summarizer` | `llm` + egress | none, no DB, no tools | LLM text only | Template text used instead |
@@ -210,11 +210,11 @@ The sensor checks, in order: size limit → known `key_id` → signature → `se
                                                                |
   HOST NETWORK NAMESPACE:  sensord        suricata
   ---------------------------------------------------------------------------
-  DOCKER BRIDGES:  backplane (internal)  postgres, control-api, ml-worker, alert-engine
+  DOCKER BRIDGES:  backplane (internal)  postgres, control-api, alert-engine
                    mgmt                  control-api, dashboard
                    llm (internal)        alert-engine, summarizer
                    egress                alert-engine, summarizer
-  NO NETWORK:      signer, dpi-worker (Unix socket of postgres)
+  NO NETWORK:      signer, dpi-worker, ml-worker (Unix socket of postgres)
 ```
 
 Forwarded packets never enter a container or a Docker bridge. `sensord` in a container is only a package for a process that loads programs into the **host** kernel, so there is no veth hop, no bridge NAT and no `docker-proxy` in the path.
@@ -310,7 +310,7 @@ The eBPF side detects a dead `sensord` through a heartbeat map updated every 100
 
 **Bias to know about:** a blocked flow never reaches the endpoint, so EDR can never confirm it. Without correction, precision for blocks is unmeasurable. The system sends a random sample of blocked flows to human review and extrapolates from that sample. Metrics store both observed and estimated counts.
 
-**Status:** alerts from [Wazuh](../controlplane/README.md#wazuh) are received, matched and used as labels; other products are not supported. A Wazuh alert counts as confirmed from a set level on, because Wazuh has no verdicts by people. Not built: `edr_covered` is always false, so all flows are still excluded from the metrics.
+**Status:** alerts from [Wazuh](../controlplane/README.md#wazuh) are received, matched and used as labels; other products are not supported. A Wazuh alert counts as confirmed from a set level on, because Wazuh has no verdicts by people. [ml-worker](../controlplane/README.md#model-quality) picks the sample and computes the metrics. Which hosts are covered is declared by people, not detected. Not built: training, golden and shadow evaluation.
 
 ### 9.2 Three metric scopes
 

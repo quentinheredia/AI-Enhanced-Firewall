@@ -1,5 +1,5 @@
 # Build from the repository root: docker build -f controlplane/Dockerfile --target control-api .
-# The other targets are signer, alert-engine and dpi-worker.
+# The other targets are signer, alert-engine, dpi-worker and ml-worker.
 FROM rust:1-trixie AS build
 WORKDIR /src
 COPY dataplane/Cargo.toml dataplane/
@@ -21,6 +21,10 @@ FROM debian:trixie-slim AS dpi-worker
 RUN install -d -o 998 -g 998 /var/log/suricata
 COPY --from=build /src/controlplane/target/release/dpi-worker /usr/local/bin/
 ENTRYPOINT ["dpi-worker"]
+
+FROM debian:trixie-slim AS ml-worker
+COPY --from=build /src/controlplane/target/release/ml-worker /usr/local/bin/
+ENTRYPOINT ["ml-worker"]
 
 FROM debian:trixie-slim AS control-api
 COPY --from=build /src/controlplane/target/release/control-api /usr/local/bin/

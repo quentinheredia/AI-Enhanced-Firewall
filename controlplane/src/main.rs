@@ -20,10 +20,14 @@ const USAGE: &str = "usage:
   control-api wazuh-token --name MANAGER --by PERSON
   control-api alerts
   control-api ack --by PERSON ALERT
+  control-api cover --by PERSON NETWORK
+  control-api uncover NETWORK
+  control-api review
+  control-api label --by PERSON --as malicious|harmless|unknown FLOW[,FLOW...]
   control-api publish --keys DIR --by PERSON FILE.bundle
 
 DATABASE_URL says where PostgreSQL is; DATABASE_PASSWORD_FILE may hold the password.
-Roles: ngfw_gateway for serve, ngfw_api for register, token, wazuh-token, alerts and ack, ngfw_signer for publish.";
+Roles: ngfw_gateway for serve, ngfw_signer for publish, ngfw_api for the others.";
 
 async fn run() -> Res<()> {
     let mut args = std::env::args().skip(1);
@@ -47,6 +51,10 @@ async fn run() -> Res<()> {
         "wazuh-token" => admin::wazuh_token(&Options::parse(args, &["name", "by"])?).await,
         "alerts" => admin::alerts().await,
         "ack" => admin::acknowledge(&Options::parse(args, &["by"])?).await,
+        "cover" => admin::cover(&Options::parse(args, &["by"])?, true).await,
+        "uncover" => admin::cover(&Options::parse(args, &[])?, false).await,
+        "review" => admin::review().await,
+        "label" => admin::label(&Options::parse(args, &["by", "as"])?).await,
         "publish" => admin::publish(&Options::parse(args, &["keys", "by"])?).await,
         _ => Err(USAGE.into()),
     }

@@ -104,6 +104,71 @@ pub async fn token(o: &Options) -> Res<()> {
     Ok(())
 }
 
+/// Declares that all hosts in a network have an endpoint agent, or no longer.
+pub async fn cover(o: &Options, covered: bool) -> Res<()> {
+    let network = o.file()?;
+    let client = connect(&config()?).await?;
+    let changed = if covered {
+        let query = "INSERT INTO covered_networks (network, added_by) VALUES ($1::text::cidr, $2)
+                     ON CONFLICT DO NOTHING";
+        client.execute(query, &[&network, &o.get("by")?]).await?
+    } else {
+        let query = "DELETE FROM covered_networks WHERE network = $1::text::cidr";
+        client.execute(query, &[&network]).await?
+    };
+    println!(
+        "{network}: {}",
+        if changed == 1 { "done" } else { "nothing to change" }
+    );
+    Ok(())
+}
+
+/// Lists the blocked flows that were picked for review.
+pub async fn review() -> Res<()> {
+    let rows = connect(&config()?)
+        .await?
+        .query(
+            "SELECT format('%s  %s  %s  %s:%s -> %s:%s  protocol %s  %s bytes  score %s%s', left(flow_uid::text, 8),
+                    to_char(flow_started_at, 'YYYY-MM-DD HH24:MI TZ'), direction, host(src_ip), src_port, host(dst_ip),
+                    dst_port, protocol, bytes_total, round(tier1_score / 65536.0, 2), '  ' || others)
+             FROM review_queue ORDER BY src_ip, dst_ip, flow_started_at",
+            &[],
+        )
+        .await?;
+    for r in &rows {
+        println!("{}", r.get::<_, String>(0));
+    }
+    if rows.is_empty() {
+        println!("nothing to review");
+    }
+    Ok(())
+}
+
+/// Stores what a person thinks of flows from [`review`].
+pub async fn label(o: &Options) -> Res<()> {
+    let malicious = match o.get("as")? {
+        "malicious" => Some(true),
+        "harmless" => Some(false),
+        "unknown" => None,
+        _ => return Err("--as must be malicious, harmless or unknown".into()),
+    };
+    let ids: Vec<&str> = o.file()?.split(',').collect();
+    let is_id = |id: &&str| id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if !ids.iter().all(is_id) {
+        return Err("give at least 8 characters of each flow's ID, separated by commas only".into());
+    }
+    let n: i32 = connect(&config()?)
+        .await?
+        .query_one(
+            "SELECT review_flows($1, $2, $3)",
+            &[&ids, &malicious, &o.get("by")?],
+        )
+        .await?
+        .get(0);
+    println!("{n} flows labelled");
+    Ok(())
+}
+
 /// Lists the alerts that are not resolved.
 pub async fn alerts() -> Res<()> {
     let rows = connect(&config()?)

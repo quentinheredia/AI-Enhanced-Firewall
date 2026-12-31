@@ -5,13 +5,14 @@
 | `signer` | Turns the `acls` table and activated models into signed bundles, and issues sensor certificates. The only holder of both keys; needs no network |
 | `alert-engine` | Evaluates [rules.yaml](../agent/rules.yaml) and tells people by mail, Slack and Teams |
 | `dpi-worker` | Reads what Suricata found and connects it with the flows that sensors report. Needs no network |
+| `ml-worker` | Measures the quality of the active model from labels, and picks blocked flows for people to review. Needs no network. Does not train |
 | `control-api` | Delivers the bundles to sensors and stores the events and flows they report, over mutual TLS 1.3. Takes alerts from Wazuh |
 
 `control-api serve` has no signing key and a database role that cannot write rules or models. Whoever takes it over can withhold bundles, but not change a sensor's policy.
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql` and `db/wazuh.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert` and `ngfw_dpi` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last five files that are missing.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql`, `db/wazuh.sql` and `db/ml.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert`, `ngfw_dpi` and `ngfw_ml` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last six files that are missing.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -31,7 +32,7 @@ signer run --key rel-2026-a.secret --key-id rel-2026-a --publishers publisher/ -
 control-api serve --cert server.pem --key server.key --client-ca ca.pem --listen 0.0.0.0:8443
 ```
 
-All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for `register`, `token`, `wazuh-token`, `alerts` and `ack`, `ngfw_alert` for `alert-engine`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
+All commands read `DATABASE_URL`, such as `postgresql://ngfw_gateway@postgres/ngfw`, and optionally the password from `DATABASE_PASSWORD_FILE`. Roles: `ngfw_gateway` for `serve`, `ngfw_api` for the commands of people, `ngfw_alert` for `alert-engine`, `ngfw_signer` for `signer` and `publish`. The database connection is not encrypted, so keep it on one host or an internal network.
 
 6. **Enrol the sensors**, as described next.
 
@@ -133,7 +134,7 @@ control-api ack --by jane 7d9f1c52
 | `DET-004`: suspicious connection for over an hour | An active model |
 | `DET-002`: endpoint alert on a flow that Tier 1 called benign | An active model, and [Wazuh](#wazuh) |
 
-`MOD-001` cannot fire either: it needs `ml-worker` and labels from people. `MOD-002` counts suspicious events that nobody has triaged; for that there is only SQL so far.
+`MOD-001`, a model that blocks too much, needs an active model and [reviews by people](#model-quality). `MOD-002` counts suspicious events that nobody has triaged; for that there is only SQL so far.
 
 ## Wazuh
 
@@ -196,6 +197,37 @@ The list needs lines such as `203.0.113.7:`, and `<list>etc/lists/bad-addresses<
 * Only the rule, the endpoint's name, the program and the connection are stored; the full log stays in Wazuh.
 * If control-api is unreachable, the script tries for about 20 to 45 s, then the alert is lost here and Wazuh notes an error in `ossec.log`. Other integrations wait meanwhile.
 
+## Model quality
+
+`MOD-001` fires if the model blocks more than 0.02% of the harmless flows. No program can tell whether a block was right, because a blocked flow never reaches its target. So people review a random sample, and the rest is estimated from it.
+
+```bash
+ml-worker run
+```
+
+1. **Declare which networks have endpoint agents** such as Wazuh's. Only flows of these hosts count, from then on; without this there are no metrics at all. `uncover` ends it:
+
+```bash
+control-api cover --by jane 192.168.1.0/24
+```
+
+2. **Review the sample every day.** For each hour, `ml-worker` picks up to 5 blocked flows; `--sample` changes that:
+
+```bash
+control-api review
+control-api label --by jane --as harmless 7d9f1c52,0a1b2c3d
+```
+
+`--as` is `malicious`, `harmless` or `unknown`. A later opinion replaces an earlier one.
+
+* **`MOD-001` needs at least 30 reviews of one day's flows**, not counting `unknown`. With 5 per hour, blocks must occur in 6 or more hours of that day. With fewer reviews it stays silent, **which does not mean that the model is good.**
+* **It comes 3 to 4 days late.** Metrics are computed 73 hours after an hour begins, because labels arrive late. For a sudden flood of blocks, watch `DET-003`.
+* **Review all that is listed, not just the easy ones**, or the estimate is wrong. Labels that arrive after 4 days still correct the metrics, but not the alert.
+* Harmless flows of declared hosts count as right if nobody reports them within 72 hours. So declare only hosts whose agent really runs.
+* The metrics are in `ngfw.classification_metrics`, by hour; `agent.v_metrics_24h` has the latest complete day.
+* If `ml-worker` stops for more than 3 days, the hours in between have no sample. Neither have hours that a sensor reports more than 15 minutes late. Nothing reports that it has stopped.
+* To go back to the previous model: `SELECT ngfw.rollback_model('default', 'jane', 'blocks too much')`.
+
 ## Deep packet inspection
 
 ```bash
@@ -257,8 +289,8 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 cargo test && ./run-linux.sh
 ```
 
-`run-linux.sh` runs the SQL tests, all four programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
+`run-linux.sh` runs the SQL tests, all five programs, PostgreSQL, stand-ins for Slack, Teams and a mail server, and a real `sensord` in a privileged container with its own network.
 
 ## Not built yet
 
-AI-written summaries for alerts, shadow and canary releases, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.
+Training of models, AI-written summaries for alerts, shadow and canary releases, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.

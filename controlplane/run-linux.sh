@@ -14,7 +14,10 @@ docker run --rm "${mounts[@]}" $image timeout 150 python3 /src/controlplane/test
 alerts=$!
 docker run --rm "${mounts[@]}" $image timeout 170 python3 /src/controlplane/tests/dpi.py /target/controlplane/debug &
 dpi=$!
+docker run --rm "${mounts[@]}" $image timeout 150 python3 /src/controlplane/tests/ml.py /target/controlplane/debug &
+ml=$!
 docker run --rm "${mounts[@]}" --privileged $image \
   timeout 200 python3 /src/controlplane/tests/e2e.py /target/controlplane/debug /target/debug || { wait; exit 1; }
+wait $ml || { wait; exit 1; }
 wait $dpi || { wait; exit 1; }
 wait $alerts

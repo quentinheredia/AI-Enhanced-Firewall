@@ -1,6 +1,6 @@
 # Run the stack on one host
 
-Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api`, `signer`, `alert-engine` and `dpi-worker`. The services in the profile `planned`, and `modeld`, are designed but not written.
+Compose starts the parts that exist: `sensord`, `suricata`, `postgres`, `control-api`, `signer`, `alert-engine`, `dpi-worker` and `ml-worker`. The services in the profile `planned`, and `modeld`, are designed but not written.
 
 You need a dedicated Linux router with kernel 6.6 or later, Docker with Compose, `ethtool`, and OpenSSL 3. `sensord` runs on CPUs 2 and 3 and Suricata on 4 to 7; on a smaller machine set `SENSOR_CPUS` and `DPI_CPUS`.
 
@@ -30,7 +30,7 @@ SIGNING_KEY_ID=rel-2026-a
 END
 umask 077
 mkdir -p root-ca secrets models keys/api-tls keys/issuing-ca keys/sensor-tls keys/bundle-pub/release keys/bundle-pub/publisher
-for name in pg_superuser api_db gateway_db signer_db alert_db dpi_db; do openssl rand -hex 32 > secrets/${name}_password; done
+for name in pg_superuser api_db gateway_db signer_db alert_db dpi_db ml_db; do openssl rand -hex 32 > secrets/${name}_password; done
 chgrp 999 secrets/*_password && chmod 640 secrets/*_password   # group of postgres in its container
 
 P256="-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
@@ -87,6 +87,7 @@ docker compose run --rm alert-engine test --rules /etc/ngfw/rules.yaml --destina
 | Suricata rules | Put `*.rules` files in `suricata/rules/`, then `docker compose restart suricata`. **None are included, and without them no threat is found in payloads.** Which of them [cause an alert](../controlplane/README.md#deep-packet-inspection) depends on their severity. With a Tier 1 model active, Suricata sees connections in full only if the model finds them suspicious; of the others it sees the first packets |
 | Suspicious flows | `ngfw.suspicious_events`; what Suricata found is in `dpi_findings`. Its own files are in the volume `eve` for a day |
 | Alerts from Wazuh | [Set up Wazuh](../controlplane/README.md#wazuh). Token: `docker compose run --rm -T admin wazuh-token --name wazuh-1 --by YOU`. Address: `https://MGMT_IP:8443/v1/webhooks/wazuh`, CA: `keys/api-tls/ca.pem`. `WAZUH_LEVEL` in `.env` sets the level |
+| Review blocks, for `MOD-001` | [How it works](../controlplane/README.md#model-quality). `docker compose run --rm admin cover --by YOU 192.168.1.0/24` once, then regularly `admin review` and `admin label`. `REVIEW_SAMPLE` in `.env` sets how many per hour |
 | Another sensor name than `gateway` | Set `SENSOR_NAME` in `.env`, so that `dpi-worker` finds it |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
 
