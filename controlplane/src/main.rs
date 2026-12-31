@@ -24,6 +24,8 @@ const USAGE: &str = "usage:
   control-api uncover NETWORK
   control-api review
   control-api label --by PERSON --as malicious|harmless|unknown FLOW[,FLOW...]
+  control-api train --by PERSON [--group NAME]
+  control-api models
   control-api publish --keys DIR --by PERSON FILE.bundle
 
 DATABASE_URL says where PostgreSQL is; DATABASE_PASSWORD_FILE may hold the password.
@@ -55,6 +57,8 @@ async fn run() -> Res<()> {
         "uncover" => admin::cover(&Options::parse(args, &[])?, false).await,
         "review" => admin::review().await,
         "label" => admin::label(&Options::parse(args, &["by", "as"])?).await,
+        "train" => admin::train(&Options::parse(args, &["by", "group"])?).await,
+        "models" => admin::models().await,
         "publish" => admin::publish(&Options::parse(args, &["keys", "by"])?).await,
         _ => Err(USAGE.into()),
     }

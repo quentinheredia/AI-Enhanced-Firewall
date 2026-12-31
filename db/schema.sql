@@ -306,7 +306,7 @@ CREATE TABLE flow_decisions (
   final_verdict       flow_verdict NOT NULL,               -- what was enforced in the end
   edr_covered         boolean NOT NULL,                    -- inside host has a live EDR agent
   review_sampled      boolean NOT NULL DEFAULT false,      -- random pick, not analyst choice
-  features            bytea,                               -- all non-benign + 5% of benign
+  features            bytea,                               -- see training.sql
   PRIMARY KEY (flow_started_at, flow_uid)
 ) PARTITION BY RANGE (flow_started_at);
 CREATE INDEX flow_decisions_tuple_idx

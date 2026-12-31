@@ -342,6 +342,8 @@ On a 256 MB router two full models may not fit. There the previous model stays o
 | Errors | 0 |
 | Skipped samples | ≤ 1%, or the p99 result is not representative |
 
+`ml-worker` does not check score drift: two models can agree on every verdict and still use different scales. It reports skipped samples and p99 but does not judge them; the sensor measures p99 itself when it loads the model.
+
 These add to the accuracy gates in [architecture §9.3](01-architecture.md). Low disagreement alone proves nothing: a candidate identical to a bad model would pass it.
 
 ---
@@ -462,5 +464,5 @@ This is exact only if the model was trained on the harness's raw integer units. 
 | Manifest schema | Example accepted; malformed variants rejected |
 | Rust interface, tree backend, breaker, hot swap | Built and tested; matches the C evaluator, no allocation on the hot path |
 | Two-signature bundles, self-test, on-device warm-up | Built and tested, including tampering and replay |
-| Shadow stage | Not built; `sensord` refuses shadow bundles |
+| Shadow stage | Built in `ml-worker`, on uploaded feature vectors. Not in `sensord`, which refuses shadow bundles |
 | WASM backend, ONNX backend, `modeld`, `fw-model-verify` | Design only |

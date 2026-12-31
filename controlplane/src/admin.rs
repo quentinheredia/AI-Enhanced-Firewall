@@ -169,6 +169,103 @@ pub async fn label(o: &Options) -> Res<()> {
     Ok(())
 }
 
+/// Asks ml-worker for a new model.
+pub async fn train(o: &Options) -> Res<()> {
+    let group = o.get_or("group", "default");
+    let asked = connect(&config()?)
+        .await?
+        .execute(
+            "INSERT INTO training_runs (sensor_group, requested_by) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            &[&group, &o.get("by")?],
+        )
+        .await?;
+    println!(
+        "{}. See `control-api models` for the result",
+        if asked == 1 {
+            "asked for"
+        } else {
+            "already waiting"
+        }
+    );
+    Ok(())
+}
+
+/// Lists the latest models and how the latest trainings ended.
+pub async fn models() -> Res<()> {
+    let client = connect(&config()?).await?;
+    let models = client
+        .query(
+            "SELECT model_version_id::text, version, sensor_group, status::text, shadow_status::text, COALESCE(status_reason, ''),
+                    golden_metrics, shadow_metrics, shadow_flows, shadow_disagreements, manifest->'thresholds'->'default'
+             FROM model_versions ORDER BY created_at DESC LIMIT 20",
+            &[],
+        )
+        .await?;
+    for r in &models {
+        let text = |i| r.get::<_, String>(i);
+        println!(
+            "{}  {}  {}: {}, shadow {}. {}",
+            text(0),
+            text(1),
+            text(2),
+            text(3),
+            text(4),
+            text(5)
+        );
+        let thresholds: Option<serde_json::Value> = r.get(10);
+        if let Some(t) = thresholds {
+            println!("    suspects from {}, blocks from {}", t["escalate"], t["drop"]);
+        }
+        let quality = |title: &str, m: &serde_json::Value| {
+            if let Some(recall) = m["recall"].as_f64() {
+                println!(
+                    "    {title}: finds {:.1}% of {} malicious flows; of {} harmless ones blocks {:.4}% (at most {:.4}%), suspects {:.2}%",
+                    recall * 100.0,
+                    m["malicious"],
+                    m["harmless"],
+                    m["blocked_harmless"].as_f64().unwrap_or(0.0) * 100.0,
+                    m["blocked_harmless_upper"].as_f64().unwrap_or(0.0) * 100.0,
+                    m["escalated_harmless"].as_f64().unwrap_or(0.0) * 100.0
+                );
+            }
+        };
+        for (i, name) in [(6, "test"), (7, "live")] {
+            let Some(m) = r.get::<_, Option<serde_json::Value>>(i) else {
+                continue;
+            };
+            quality(name, &m["candidate"]);
+            quality(&format!("{name}, active model"), &m["active"]);
+            if i == 7 {
+                println!(
+                    "    live: {} flows, {} judged differently; {} newly blocked, {} no longer",
+                    r.get::<_, i64>(8),
+                    r.get::<_, i64>(9),
+                    m["new_blocks"],
+                    m["lost_blocks"]
+                );
+                for wait in m["waits_for"].as_array().into_iter().flatten() {
+                    println!("    waits: {}", wait.as_str().unwrap_or_default());
+                }
+            }
+        }
+    }
+    let runs = client
+        .query(
+            "SELECT to_char(requested_at, 'YYYY-MM-DD HH24:MI TZ'), sensor_group, requested_by, COALESCE(result, 'waiting')
+             FROM training_runs ORDER BY requested_at DESC LIMIT 5",
+            &[],
+        )
+        .await?;
+    for r in &runs {
+        let text = |i| r.get::<_, String>(i);
+        println!("training {} for {} by {}: {}", text(0), text(1), text(2), text(3));
+    }
+    if models.is_empty() && runs.is_empty() {
+        println!("no models");
+    }
+    Ok(())
+}
+
 /// Lists the alerts that are not resolved.
 pub async fn alerts() -> Res<()> {
     let rows = connect(&config()?)

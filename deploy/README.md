@@ -52,6 +52,9 @@ docker compose build
 docker run --rm --network none -v "$PWD/root-ca:/out" ngfw/signer:dev keygen --key-id rel-2026-a /out
 mv root-ca/rel-2026-a.secret secrets/bundle_signing_key
 mv root-ca/rel-2026-a.pub keys/bundle-pub/release/
+docker run --rm --network none -v "$PWD/root-ca:/out" ngfw/signer:dev keygen --key-id ml-worker /out
+mv root-ca/ml-worker.secret secrets/ml_worker_key
+mv root-ca/ml-worker.pub keys/bundle-pub/publisher/
 ```
 
 **Edit `secrets/alert_destinations`:** it says where alerts go. [Slack and Teams](../controlplane/README.md#alerts) work too.
@@ -88,6 +91,7 @@ docker compose run --rm alert-engine test --rules /etc/ngfw/rules.yaml --destina
 | Suspicious flows | `ngfw.suspicious_events`; what Suricata found is in `dpi_findings`. Its own files are in the volume `eve` for a day |
 | Alerts from Wazuh | [Set up Wazuh](../controlplane/README.md#wazuh). Token: `docker compose run --rm -T admin wazuh-token --name wazuh-1 --by YOU`. Address: `https://MGMT_IP:8443/v1/webhooks/wazuh`, CA: `keys/api-tls/ca.pem`. `WAZUH_LEVEL` in `.env` sets the level |
 | Review blocks, for `MOD-001` | [How it works](../controlplane/README.md#model-quality). `docker compose run --rm admin cover --by YOU 192.168.1.0/24` once, then regularly `admin review` and `admin label`. `REVIEW_SAMPLE` in `.env` sets how many per hour |
+| Train a model on your own flows | [How it works](../controlplane/README.md#train-a-model). `docker compose run --rm admin train --by YOU`, then `admin models`. `SHADOW_DAYS`, `SHADOW_FLOWS`, `SHADOW_MALICIOUS` and `SHADOW_DISAGREEMENT` in `.env` set what a candidate must show |
 | Another sensor name than `gateway` | Set `SENSOR_NAME` in `.env`, so that `dpi-worker` finds it |
 | Stop filtering | `docker compose stop sensord` is **not** enough, the kernel goes on: then also `docker compose run --rm --no-deps sensord detach` |
 

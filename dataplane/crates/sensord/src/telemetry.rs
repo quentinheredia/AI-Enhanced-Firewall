@@ -5,14 +5,17 @@ use crate::delivery::uuid;
 use crate::features::endpoints;
 use crate::kernel::{ip, FlowKey, FlowState};
 use fw_bundle::{hex, sha256};
-use fw_model::Verdict;
+use fw_model::{abi::MISSING, Verdict, N_FEATURES};
 use serde_json::Value;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 const SECOND: u64 = 1_000_000_000;
-/// Flows in one request. The server takes 256 KB.
+/// Flows in one request, and their size. The server takes 256 KB.
 pub const BATCH: usize = 400;
+const BATCH_BYTES: usize = 250_000;
+/// Decisions of one flow whose inputs are reported: the first ones and the latest.
+const VECTORS: usize = 6;
 /// Most flows are short. Harmless ones are reported once, at their end, unless they last.
 const PATIENCE: u64 = 10 * SECOND;
 /// A flow that goes on is reported again after this.
@@ -33,10 +36,14 @@ pub struct Judged {
     pub score: u32,
     pub latency_us: u32,
     pub model: Option<[u8; 32]>,
+    /// What the model saw.
+    pub features: [i32; N_FEATURES],
 }
 
 struct Tracked {
     last: Judged,
+    /// A model judges a flow again and again as it grows, so training needs more than the end.
+    vectors: Vec<[i32; N_FEATURES]>,
     ended: bool,
     /// Something the control plane should know soon.
     news: bool,
@@ -92,6 +99,10 @@ impl Tracker {
                 let t = e.get_mut();
                 t.news |= t.last.verdict != j.verdict;
                 t.last = *j;
+                if t.vectors.len() == VECTORS {
+                    t.vectors.pop();
+                }
+                t.vectors.push(j.features);
                 t.ended = false;
                 t.revision = t.revision.wrapping_add(1);
             }
@@ -99,6 +110,7 @@ impl Tracker {
             Entry::Vacant(e) => {
                 e.insert(Tracked {
                     last: *j,
+                    vectors: vec![j.features],
                     ended: false,
                     news: !harmless,
                     sent: None,
@@ -152,11 +164,21 @@ impl Tracker {
             Some(Verdict::Escalate) => 1,
             _ => 2,
         });
-        due.truncate(max);
-        Batch {
-            flows: due.iter().map(|(id, t)| self.report(id, t)).collect(),
-            ids: due.iter().map(|(id, t)| (**id, t.revision)).collect(),
+        let mut batch = Batch {
+            flows: Vec::new(),
+            ids: Vec::new(),
+        };
+        let mut bytes = 2;
+        for (id, t) in due.into_iter().take(max) {
+            let flow = self.report(id, t);
+            bytes += flow.to_string().len() + 1;
+            if bytes > BATCH_BYTES {
+                break;
+            }
+            batch.flows.push(flow);
+            batch.ids.push((*id, t.revision));
         }
+        batch
     }
 
     /// The control plane has stored the batch.
@@ -199,6 +221,10 @@ impl Tracker {
         id.extend(first_ns.to_le_bytes());
         let id: [u8; 16] = sha256(&id)[..16].try_into().expect("16 bytes");
         let [(src, src_port), (dst, dst_port)] = endpoints(key, f.inbound != 0);
+        // Schema 1. Another one needs another field, or the two would be mixed in training.
+        let features: Vec<_> = (t.vectors.iter())
+            .map(|x| x.map(|v| (v != MISSING).then_some(v)))
+            .collect();
         let seconds = |since: u64| self.now.saturating_sub(since) as f64 / SECOND as f64;
         serde_json::json!({
             "uid": uuid(id),
@@ -218,6 +244,7 @@ impl Tracker {
             "bytes_out": f.bytes[0], "bytes_in": f.bytes[1],
             "packets_out": f.pkts[0], "packets_in": f.pkts[1],
             "age_s": seconds(*first_ns), "idle_s": seconds(f.last_ns),
+            "features": features,
         })
     }
 }
@@ -260,6 +287,7 @@ mod tests {
             score: 7,
             latency_us: 80,
             model: verdict.map(|_| [1; 32]),
+            features: [MISSING; N_FEATURES],
         }
     }
 
@@ -378,12 +406,36 @@ mod tests {
 
     #[test]
     fn a_batch_fits_into_a_request() {
-        let mut j = judged(65_000, 1, Some(Verdict::Escalate));
-        (j.key.lan, j.key.remote) = ([0xab; 16], [0xcd; 16]);
-        (j.flow.bytes, j.flow.pkts) = ([u64::MAX / 4; 2], [u64::MAX / 4; 2]);
+        let mut t = Tracker::new(b"boot", 999);
+        for port in 0..300 {
+            let mut j = judged(65_000 + port, 1, Some(Verdict::Drop));
+            (j.key.lan, j.key.remote) = ([0xab; 16], [0xcd; 16]);
+            (j.flow.bytes, j.flow.pkts) = ([u64::MAX / 4; 2], [u64::MAX / 4; 2]);
+            j.features = [i32::MIN + 1; N_FEATURES];
+            (0..9).for_each(|_| t.judged(&j));
+        }
+        let mut reported = 0;
+        while !t.is_empty() {
+            let batch = step(&mut t, 1_000_000, &[]);
+            assert!(serde_json::to_vec(&batch).unwrap().len() < 256 << 10);
+            assert!(!batch.is_empty());
+            reported += batch.len();
+        }
+        assert_eq!(reported, 300);
+    }
+
+    #[test]
+    fn the_first_inputs_and_the_latest_are_reported() {
         let mut t = Tracker::new(b"boot", 9);
-        t.judged(&j);
-        let one = step(&mut t, 1_000_000, &[j])[0].to_string().len() + 1;
-        assert!(one * BATCH < 256 << 10, "{one}");
+        let mut j = judged(1, 100, Some(Verdict::Allow));
+        for checkpoint in 1..=9 {
+            j.features[31] = checkpoint;
+            t.judged(&j);
+        }
+        let sent = step(&mut t, 200, &[]);
+        let vectors = sent[0]["features"].as_array().unwrap();
+        let seen: Vec<_> = vectors.iter().map(|x| x[31].as_i64().unwrap()).collect();
+        assert_eq!(seen, [1, 2, 3, 4, 5, 9]);
+        assert_eq!(vectors[0][0], Value::Null, "missing is not zero");
     }
 }

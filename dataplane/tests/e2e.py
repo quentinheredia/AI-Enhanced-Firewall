@@ -400,6 +400,7 @@ def delivery(p):
     flows = lambda port: [f for r in seen() for f in r.get("flows", []) if f["dst_port"] == port and f["model"]]
     ok(wait_for(lambda: flows(4444) and flows(8443) and flows(80), 20), "flows are reported")
     f = flows(4444)[0]
+    ok(all(x[1] == 4444 and x[0] == 6 for x in f["features"]) and f["features"][0][31] == 1, "with what the model saw, from the first packet on")
     ok((f["verdict"], f["ended"], f["src_ip"], f["dst_ip"], f["direction"]) == ("malicious", True, "10.1.0.2", "10.2.0.2", "outbound"), "a blocked one, with addresses and direction")
     ok(flows(8443)[0]["verdict"] == "suspicious" and flows(8443)[0]["model"] == stats()["model_sha256"], "a suspicious one, with the model that judged it")
     harmless = {}

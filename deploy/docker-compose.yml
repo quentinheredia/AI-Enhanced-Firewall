@@ -115,7 +115,8 @@ services:
       - ../db/telemetry.sql:/docker-entrypoint-initdb.d/007_telemetry.sql:ro
       - ../db/wazuh.sql:/docker-entrypoint-initdb.d/008_wazuh.sql:ro
       - ../db/ml.sql:/docker-entrypoint-initdb.d/009_ml.sql:ro
-      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/010_passwords.sh:ro
+      - ../db/training.sql:/docker-entrypoint-initdb.d/010_training.sql:ro
+      - ./postgres-passwords.sh:/docker-entrypoint-initdb.d/011_passwords.sh:ro
     networks: [backplane]
     secrets: [pg_superuser_password, api_db_password, gateway_db_password, signer_db_password, alert_db_password, dpi_db_password, ml_db_password]
     healthcheck:
@@ -177,14 +178,20 @@ services:
     <<: *hardened
     image: ngfw/ml-worker:${NGFW_VERSION:-dev}
     build: { context: .., dockerfile: controlplane/Dockerfile, target: ml-worker }
-    command: [run, --sample, "${REVIEW_SAMPLE:-5}"]
+    command:
+      [run, --sample, "${REVIEW_SAMPLE:-5}", --key, /run/secrets/ml_worker_key, --key-id, ml-worker, --models, /var/lib/ngfw/models,
+       --shadow-days, "${SHADOW_DAYS:-7}", --shadow-flows, "${SHADOW_FLOWS:-1000000}",
+       --shadow-malicious, "${SHADOW_MALICIOUS:-200}", --shadow-disagreement, "${SHADOW_DISAGREEMENT:-0.02}"]
     network_mode: none
+    cpu_shares: 256      # training must not slow down anything else
+    mem_limit: 2g
     environment:
       DATABASE_URL: postgresql://ngfw_ml@/ngfw?host=/var/run/postgresql
       DATABASE_PASSWORD_FILE: /run/secrets/ml_db_password
     volumes:
       - pgsock:/var/run/postgresql
-    secrets: [ml_db_password]
+      - ./models:/var/lib/ngfw/models   # writes trained models; the signer checks every file
+    secrets: [ml_db_password, ml_worker_key]
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -247,4 +254,5 @@ secrets:
   api_tls_key: { file: ./secrets/api_tls_key }
   issuing_ca_key: { file: ./secrets/issuing_ca_key }
   bundle_signing_key: { file: ./secrets/bundle_signing_key }
+  ml_worker_key: { file: ./secrets/ml_worker_key }
   llm_api_key: { file: ./secrets/llm_api_key }

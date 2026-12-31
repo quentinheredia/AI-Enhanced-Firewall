@@ -90,7 +90,7 @@ The TLS library is rustls with `ring`, which has no post-quantum key exchange. T
 
 ## Flow reports
 
-With `--control-url`, `sensord` reports flows to the control plane: addresses, ports, sizes, times, and the verdict with its score and model. **No names, no payload.** Flows that an ACL allows or denies are not reported.
+With `--control-url`, `sensord` reports flows to the control plane: addresses, ports, sizes, times, the verdict with its score and model, and the features the model saw at the first five decisions and the latest one. **No names, no payload.** Flows that an ACL allows or denies are not reported.
 
 * Suspicious and blocked flows are reported within about 7 s, harmless ones when they end or after 10 s, and open ones again every 1 to 5 minutes.
 * Enforcement never waits for this. While the control plane is away, up to 65,536 flows (8,192 with `--edge`) are kept in memory; more are lost and counted.

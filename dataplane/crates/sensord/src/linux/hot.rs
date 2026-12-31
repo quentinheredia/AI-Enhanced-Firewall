@@ -77,7 +77,8 @@ pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
             // The kernel copies a payload before it sends the event for the same packet.
             read_captures(&mut maps.captures, &mut maps.context, &mut hellos, shared);
             let context = maps.context.lookup(&event.key, &event.flow);
-            let decision = worker.decide(&shared.slots, &features::vector(&event, &context));
+            let x = features::vector(&event, &context);
+            let decision = worker.decide(&shared.slots, &x);
             if decision.breaker_opened {
                 shared.breaker_opened.store(true, Relaxed);
             }
@@ -90,6 +91,7 @@ pub fn run(mut maps: HotMaps, shared: &Shared, realtime: bool) -> ! {
                 latency_us: (now.saturating_sub(event.trigger_ns) / 1000).min(i32::MAX as u64)
                     as u32,
                 model: decision.verdict.and_then(|_| worker.model()),
+                features: *x.ints(),
             };
             let result = match decision.verdict {
                 None => {

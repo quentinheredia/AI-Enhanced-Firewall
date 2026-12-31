@@ -244,6 +244,28 @@ def main():
     sh("docker compose restart ml-worker")
     ok(wait_for(lambda: told("Block false-positive rate", "m1"), 60), "MOD-001: people hear that the model blocks too much")
 
+    # Training, from what the sensor reported. Here port 8443 is the attack and 4444 is harmless: the
+    # opposite of m1, so that it shows which model is at work.
+    ok(sql("SELECT count(*) > 50, bool_and(get_byte(features, 4) + 256 * get_byte(features, 5) = dst_port) FROM ngfw.flow_decisions WHERE features IS NOT NULL") == "t|t", "flows are stored with the features the model saw")
+    sql("""CREATE TEMP TABLE seen AS SELECT features, dst_port = 8443 AS bad, row_number() OVER (PARTITION BY dst_port = 8443) - 1 AS n, count(*) OVER (PARTITION BY dst_port = 8443) AS of
+             FROM ngfw.flow_decisions WHERE features IS NOT NULL AND dst_port IN (4444, 8080, 8443);
+        CREATE TEMP TABLE made AS SELECT date_trunc('day', now(), 'UTC') - d * interval '1 day' + i * interval '1 second' AS at, gen_random_uuid() AS uid, i <= 60 AS bad, i
+             FROM generate_series(4, 9) d, generate_series(1, 18060) i;
+        INSERT INTO ngfw.training_flows SELECT at, uid, 'default', features, 1, NOT bad FROM made JOIN seen USING (bad) WHERE n = i % of;
+        INSERT INTO ngfw.flow_labels (flow_started_at, flow_uid, source, source_ref, is_malicious, created_by) SELECT at, uid, 'dpi', 'x', true, 'x' FROM made WHERE bad""")
+    sh("docker compose run --rm -T admin train --by jane")
+    result = lambda: sql("SELECT result FROM ngfw.training_runs")
+    start = time.time()
+    ok(wait_for(result, 100) and "now compared with the active model" in result(), f"a model is trained on request ({time.time() - start:.0f} s): {result()}")
+    ok("shadow running" in sh("docker compose run --rm -T admin models"), "and people see that it is being compared")
+    ok(not talk(4444) and talk(8443), "which changes nothing yet")
+    # The comparison takes a week; controlplane/tests/train.py tests it.
+    sql("""UPDATE ngfw.model_versions SET shadow_status = 'passed' WHERE status = 'shadow';
+        UPDATE ngfw.model_versions SET status = 'approved', approved_by = 'jane', approved_at = now() WHERE status = 'shadow'""")
+    ok(wait_for(lambda: sql("SELECT signing_key_id FROM ngfw.model_versions WHERE status = 'approved'") == "rel-2026-a"), "the signer accepts what ml-worker has built")
+    sql("SELECT ngfw.activate_model(model_version_id, 'jane') FROM ngfw.model_versions WHERE status = 'approved'")
+    ok(wait_for(lambda: talk(4444) and not talk(8443)) and talk(), "sensord runs it: it blocks what it learned to block, and nothing else")
+
     # Isolation.
     networks = lambda service: sh(f"docker inspect -f '{{{{.HostConfig.NetworkMode}}}}' $(docker compose ps -q {service})")
     ok(networks("signer") == networks("dpi-worker") == networks("ml-worker") == "none", "the signer, dpi-worker and ml-worker have no network")

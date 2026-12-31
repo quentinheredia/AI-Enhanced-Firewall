@@ -57,7 +57,7 @@ def database():
     sh(f"runuser -u postgres -- {PG}/initdb -D {WORK}/pg --auth-local=trust --auth-host=scram-sha-256")
     postgres("start")
     sh(f"psql -qX -h {WORK}/sock -U postgres -d postgres -c 'CREATE DATABASE ngfw'")
-    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "ml"):
+    for f in ("schema", "alerting", "model_harness", "signing", "enrolment", "alert_engine", "telemetry", "wazuh", "ml", "training"):
         sh(f"psql -qX -v ON_ERROR_STOP=1 -h {WORK}/sock -U postgres -d ngfw -f {REPO}/db/{f}.sql")
     for role in ("ml", "alert", "api"):
         sql(f"ALTER ROLE ngfw_{role} PASSWORD '{role}-test'")
@@ -161,7 +161,8 @@ def metrics(harmless, by_hour):
     get = lambda c, scope="tier1_block": sql(f"SELECT {c} FROM agent.v_metrics_24h WHERE scope = '{scope}'")
     ok(wait_for(lambda: get("sample_size") == "25"), "after 72 hours the metrics of each hour are computed")
     # 5 of 30 reviews are 'unknown' and do not count. In the first hour 1 of 5 was wrong, so 35 others count as 7 more.
-    ok(get("fp, tp, fn, tn, round(false_positive_rate::numeric, 6), model_version") == f"1|24|0|10000|{8 / 10008:.6f}|1", "unreviewed blocks are estimated from the sample")
+    estimate = lambda: get("fp, tp, fn, tn, round(false_positive_rate::numeric, 6), model_version")
+    ok(wait_for(lambda: estimate() == f"1|24|0|10000|{8 / 10008:.6f}|1"), f"unreviewed blocks are estimated from the sample ({estimate()})")
     time.sleep(2.5)
     ok(not alerts("MOD-001"), "with fewer than 30 reviews MOD-001 stays silent")
     begin = time.time()
@@ -196,7 +197,7 @@ def trouble():
     ok(wait_for(lambda: "too late for old" in log() and sql("SELECT count(*) FROM ngfw.job_queue") == "0"), "a label for deleted flows changes nothing and blocks nothing")
     before = sql("SELECT sum(tp), sum(fp), sum(tn), sum(fn) FROM ngfw.classification_metrics")
     sql("UPDATE ngfw.ml_hours SET computed_at = NULL")
-    ok(wait_for(lambda: sql("SELECT count(*) FROM ngfw.ml_hours WHERE computed_at IS NOT NULL") >= "10") and sql("SELECT sum(tp), sum(fp), sum(tn), sum(fn) FROM ngfw.classification_metrics") == before, "computing again changes nothing")
+    ok(wait_for(lambda: int(sql("SELECT count(*) FROM ngfw.ml_hours WHERE computed_at IS NOT NULL")) >= 10 and sql("SELECT count(*) FROM ngfw.due_hours() WHERE task = 'compute'") == "0") and sql("SELECT sum(tp), sum(fp), sum(tn), sum(fn) FROM ngfw.classification_metrics") == before, "computing again changes nothing")
     postgres("stop")
     time.sleep(1.5)
     postgres("start")

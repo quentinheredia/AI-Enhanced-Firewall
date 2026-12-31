@@ -5,14 +5,14 @@
 | `signer` | Turns the `acls` table and activated models into signed bundles, and issues sensor certificates. The only holder of both keys; needs no network |
 | `alert-engine` | Evaluates [rules.yaml](../agent/rules.yaml) and tells people by mail, Slack and Teams |
 | `dpi-worker` | Reads what Suricata found and connects it with the flows that sensors report. Needs no network |
-| `ml-worker` | Measures the quality of the active model from labels, and picks blocked flows for people to review. Needs no network. Does not train |
+| `ml-worker` | Measures the quality of the active model from labels, and picks blocked flows for people to review. Trains new models on request. Needs no network |
 | `control-api` | Delivers the bundles to sensors and stores the events and flows they report, over mutual TLS 1.3. Takes alerts from Wazuh |
 
 `control-api serve` has no signing key and a database role that cannot write rules or models. Whoever takes it over can withhold bundles, but not change a sensor's policy.
 
 ## Set up
 
-1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql`, `db/wazuh.sql` and `db/ml.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert`, `ngfw_dpi` and `ngfw_ml` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last six files that are missing.
+1. **Database:** apply `db/schema.sql`, `db/alerting.sql`, `db/model_harness.sql`, `db/signing.sql`, `db/enrolment.sql`, `db/alert_engine.sql`, `db/telemetry.sql`, `db/wazuh.sql`, `db/ml.sql` and `db/training.sql`, in this order, to an empty PostgreSQL 16 or later. Give `ngfw_api`, `ngfw_gateway`, `ngfw_signer`, `ngfw_alert`, `ngfw_dpi` and `ngfw_ml` passwords. For a database created earlier, add `announce_bundle()` and its trigger from `db/schema.sql`, then apply those of the last seven files that are missing. **Apply `db/training.sql` before you start the new `control-api`,** or it stores no features.
 2. **Certificate authority and server certificate:** see [Certificates](#certificates).
 3. **Make the signing key.** Copy `rel-2026-a.pub` to `<keys>/release/` on every sensor. Back up `rel-2026-a.secret` offline: whoever has it controls every sensor.
 
@@ -228,6 +228,42 @@ control-api label --by jane --as harmless 7d9f1c52,0a1b2c3d
 * If `ml-worker` stops for more than 3 days, the hours in between have no sample. Neither have hours that a sensor reports more than 15 minutes late. Nothing reports that it has stopped.
 * To go back to the previous model: `SELECT ngfw.rollback_model('default', 'jane', 'blocks too much')`.
 
+## Train a model
+
+Sensors report what the model saw at each decision about a flow: 32 numbers such as port, packet sizes, timing and TLS properties. `ml-worker` learns from these numbers and the labels. **It trains only when a person asks, and only a person can approve the result.**
+
+```bash
+signer keygen --key-id ml-worker keys/
+ml-worker run --key ml-worker.secret --key-id ml-worker --models models/
+control-api train --by jane
+control-api models
+```
+
+Give `ml-worker.pub` to the signer (`--publishers`) and to every sensor (`publisher/`), and restart them. `--models` is the signer's model directory.
+
+**What it learns from:**
+
+* *Malicious:* flows labelled by Suricata, Wazuh or people.
+* *Harmless:* flows labelled so, and flows of [declared hosts](#model-quality) that passed and that nobody reported within 72 hours. **Without `control-api cover` there are none.** Of each hour, 1,000 random ones are kept.
+* Blocked flows without a label are never used, or the model would learn from its own opinion.
+* This also works before there is a model. The data stays for 90 days and contains no addresses.
+
+**What happens:**
+
+1. **Training** on the older days. The latest days are held back as a test. It needs at least 1,000 harmless flows on each side, 50 malicious ones for training and 20 for the test, on different days.
+2. **Test.** The model must find 90% of the malicious flows, and no fewer than the active model. The thresholds are chosen so that it suspects about 1% of the harmless flows.
+3. **Blocking has to be proven safe:** at most 1 in 10,000 harmless flows, with 95% certainty. That takes 30,000 harmless flows in the test. **With fewer, the model only suspects and never blocks.**
+4. **Comparison** with the active model on live flows, without effect on them: 7 days, 1 million flows, 200 malicious ones, at most 2% judged differently. The first model of a group skips this, because there is nothing to compare it with.
+5. **Approval** by a person, as under [Release a model](#release-a-model), steps 2 and 3. The file is already registered.
+
+`control-api models` shows the results and what a candidate still waits for. A new candidate replaces the last one that was not approved. If the active model changes during the comparison, the candidate is rejected.
+
+* **A small network may never reach these numbers.** `--shadow-days`, `--shadow-flows`, `--shadow-malicious` and `--shadow-disagreement` change them; the values used are stored with the model. Lower numbers prove less.
+* One training uses at most 400,000 flows, labelled ones first. That took 20 s and 850 MB on an Apple M2 Pro.
+* A better model than a bad one judges many flows differently. Then raise `--shadow-disagreement`.
+* **The model is only as good as the labels.** It learns what Suricata's rules and your endpoint agents already find, and may recognise it earlier or in encrypted flows. Whoever can forge labels can mislead it.
+* The test cannot see harmless flows that the active model blocked and nobody reviewed.
+
 ## Deep packet inspection
 
 ```bash
@@ -276,11 +312,11 @@ For a bundle that was signed elsewhere, if you run no signer: a running signer r
 * A sensor gets only the newest bundle of each kind for its group. If it refused that one, it gets the one before, if that is still newer than its own.
 * The signer checks everything again every 30 s, and whenever a rule expires. Sequence numbers start from the time, so they keep rising after a database restore.
 * Old bundles are never deleted from `signed_bundles`.
-* Shadow bundles are never made or sent, because `sensord` cannot use them yet.
+* Shadow bundles are never made or sent, because `sensord` cannot use them. Candidates are compared in `ml-worker` instead.
 * Each certificate has one live connection; a new one closes the old. Connections end after 12 hours so that certificate expiry takes effect.
 * Clients without a certificate can only enrol or, with a token, deliver Wazuh alerts: at most 32 at a time, for at most 60 s each. A sensor can ask for 5 certificates per hour, a token for 20.
 * Limits: 256 handshakes at a time, 100 events per request, 600 events and 3 million flows per sensor and hour, 6,000 alerts per Wazuh token and hour (kept in memory, so a restart resets it). Whatever exceeds them is lost.
-* **Flows:** with a model, every connection gets a row in `flow_decisions`, about 300 bytes, kept for 7 days. `active_connections` holds the open ones.
+* **Flows:** every connection gets a row in `flow_decisions`, about 700 bytes with its features, kept for 7 days. `active_connections` holds the open ones.
 * While PostgreSQL is down, sensors get 503 and retry. Their enforcement is not affected.
 
 ## Test
@@ -293,4 +329,4 @@ cargo test && ./run-linux.sh
 
 ## Not built yet
 
-Training of models, AI-written summaries for alerts, shadow and canary releases, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.
+AI-written summaries for alerts, canary releases, training on data from outside such as recorded attacks, webhooks for products other than Wazuh, and the dashboard API. Of DPI: blocking a flow, storing its packets, and mirroring less when Suricata cannot keep up.

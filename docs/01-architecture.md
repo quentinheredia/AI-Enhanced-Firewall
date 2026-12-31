@@ -140,7 +140,7 @@ The 1 Gbps SLA applies to the Phase 2 x86_64/ARM64 host. A 256 MB MIPS router ma
 | `control-api` | backplane + `mgmt`, publishes 8443 | none | Sensor API, webhooks, dashboard API, correlation | Sensors run on last-known-good |
 | `signer` | **none** (PostgreSQL over a Unix socket) | none, sole holder of the signing key | Signs ACLs and approved models | No new bundles; nothing else changes |
 | `postgres` | backplane | none | State, queue, metrics | Telemetry buffered, then drop-oldest |
-| `ml-worker` | **none** (PostgreSQL over a Unix socket) | none | Sample for review, quality metrics. Planned: batch training, golden and shadow evaluation | Metrics are late |
+| `ml-worker` | **none** (PostgreSQL over a Unix socket) | none | Sample for review, quality metrics, training on request, test on later days, shadow comparison | Metrics are late |
 | `dashboard` | `mgmt`, bound to the management IP; talks to `control-api` only | none | UI | No enforcement impact |
 | `alert-engine` | backplane + egress | none | Deterministic alerting and delivery | Alerts wait in the outbox |
 | `summarizer` | `llm` + egress | none, no DB, no tools | LLM text only | Template text used instead |
@@ -310,7 +310,7 @@ The eBPF side detects a dead `sensord` through a heartbeat map updated every 100
 
 **Bias to know about:** a blocked flow never reaches the endpoint, so EDR can never confirm it. Without correction, precision for blocks is unmeasurable. The system sends a random sample of blocked flows to human review and extrapolates from that sample. Metrics store both observed and estimated counts.
 
-**Status:** alerts from [Wazuh](../controlplane/README.md#wazuh) are received, matched and used as labels; other products are not supported. A Wazuh alert counts as confirmed from a set level on, because Wazuh has no verdicts by people. [ml-worker](../controlplane/README.md#model-quality) picks the sample and computes the metrics. Which hosts are covered is declared by people, not detected. Not built: training, golden and shadow evaluation.
+**Status:** alerts from [Wazuh](../controlplane/README.md#wazuh) are received, matched and used as labels; other products are not supported. A Wazuh alert counts as confirmed from a set level on, because Wazuh has no verdicts by people. [ml-worker](../controlplane/README.md#model-quality) picks the sample and computes the metrics. Which hosts are covered is declared by people, not detected. It also keeps training data and [trains](../controlplane/README.md#train-a-model).
 
 ### 9.2 Three metric scopes
 
@@ -334,6 +334,8 @@ The candidate is evaluated centrally on live feature vectors using the **same Ru
 | Disagreement with champion | ≤ 2% of flows, and a human reviews a sample |
 | Inference cost | p99 within budget on every supported architecture |
 | Approval | Named human, recorded; the signer verifies it |
+
+**Status:** [built](../controlplane/README.md#train-a-model) for models that `ml-worker` trains, with three differences. The golden dataset is the latest days of this network's own labelled flows. Attack families are not told apart, because labels do not name them. A sensor cannot score candidates itself.
 
 A small homelab may never collect 200 real positives. In that case supplement with replayed attack PCAPs and label the evaluation as synthetic. Do not quietly lower the bar.
 

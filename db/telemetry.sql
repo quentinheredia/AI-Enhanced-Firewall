@@ -29,69 +29,7 @@ SELECT e.event_id, e.created_at, s.sensor_group, e.sensor_id, e.community_id, e.
 FROM ngfw.suspicious_events e JOIN ngfw.sensors s USING (sensor_id)
 WHERE e.created_at > now() - interval '7 days';
 
--- --------------------------------------------------------------- flow reports
--- One report per flow and call; repeating a report changes nothing. Ages instead of times,
--- because the clock of a router can be wrong. The start is fixed by the first report.
-CREATE FUNCTION ingest_flows(p_sensor uuid, p_flows jsonb) RETURNS void
-LANGUAGE sql SECURITY DEFINER SET search_path = ngfw, pg_catalog AS $$
-  WITH sent AS MATERIALIZED (
-    SELECT DISTINCT ON (r.uid) r.*, s.sensor_group, m.model_version_id,
-           COALESCE(a.started_at, now() - make_interval(secs => r.age_s)) AS started_at,
-           CASE WHEN r.ended THEN now() - make_interval(secs => r.idle_s) END AS ended_at
-    FROM jsonb_to_recordset(p_flows) AS r(
-           uid uuid, community_id text, direction flow_direction, protocol smallint,
-           src_ip inet, src_port integer, dst_ip inet, dst_port integer,
-           verdict flow_verdict, score integer, latency_us integer, model text, ended boolean,
-           bytes_out bigint, bytes_in bigint, packets_out bigint, packets_in bigint,
-           age_s float8, idle_s float8)
-    JOIN sensors s ON s.sensor_id = p_sensor
-    LEFT JOIN active_connections a ON a.sensor_id = p_sensor AND a.flow_uid = r.uid
-    LEFT JOIN LATERAL (
-      SELECT v.model_version_id FROM model_versions v
-       WHERE v.sensor_group = s.sensor_group AND v.artifact_sha256 = decode(r.model, 'hex')
-       ORDER BY v.status = 'active' DESC, v.created_at DESC LIMIT 1) m ON true
-  ), live AS (
-    INSERT INTO active_connections AS c (sensor_id, flow_uid, community_id, direction, protocol,
-      src_ip, src_port, dst_ip, dst_port, verdict, tier1_score, bytes_out, bytes_in,
-      packets_out, packets_in, started_at, last_seen_at, ended_at)
-    SELECT p_sensor, uid, community_id, direction, protocol, src_ip, src_port, dst_ip, dst_port,
-           verdict, score, bytes_out, bytes_in, packets_out, packets_in, started_at, now(), ended_at
-    FROM sent
-    ON CONFLICT (sensor_id, flow_uid) DO UPDATE SET
-      verdict = EXCLUDED.verdict, tier1_score = EXCLUDED.tier1_score,
-      bytes_out = EXCLUDED.bytes_out, bytes_in = EXCLUDED.bytes_in,
-      packets_out = EXCLUDED.packets_out, packets_in = EXCLUDED.packets_in,
-      last_seen_at = now(), ended_at = EXCLUDED.ended_at
-  ), decided AS (
-    INSERT INTO flow_decisions AS d (flow_started_at, flow_uid, sensor_id, sensor_group,
-      model_version_id, community_id, direction, protocol, src_ip, src_port, dst_ip, dst_port,
-      bytes_total, packets_total, flow_ended_at, tier1_verdict, tier1_score, tier1_latency_us,
-      final_verdict, edr_covered)
-    SELECT started_at, uid, p_sensor, sensor_group, model_version_id, community_id, direction,
-           protocol, src_ip, src_port, dst_ip, dst_port, bytes_out + bytes_in,
-           packets_out + packets_in, ended_at, verdict, score, latency_us, verdict, false
-    FROM sent
-    -- Without a partition for its first day, a flow that is days old is left out.
-    WHERE verdict IS NOT NULL AND model_version_id IS NOT NULL
-      AND to_regclass('ngfw.flow_decisions_' || to_char(started_at AT TIME ZONE 'UTC', 'YYYYMMDD')) IS NOT NULL
-    ON CONFLICT (flow_started_at, flow_uid) DO UPDATE SET
-      model_version_id = EXCLUDED.model_version_id, bytes_total = EXCLUDED.bytes_total,
-      packets_total = EXCLUDED.packets_total, flow_ended_at = EXCLUDED.flow_ended_at,
-      tier1_verdict = EXCLUDED.tier1_verdict, tier1_score = EXCLUDED.tier1_score,
-      tier1_latency_us = EXCLUDED.tier1_latency_us, final_verdict = EXCLUDED.final_verdict
-      WHERE d.sensor_id = EXCLUDED.sensor_id
-  )
-  INSERT INTO suspicious_events AS e (flow_started_at, flow_uid, sensor_id, model_version_id,
-    community_id, direction, protocol, src_ip, src_port, dst_ip, dst_port, tier1_verdict,
-    tier1_score, tier1_confidence)
-  SELECT started_at, uid, p_sensor, model_version_id, community_id, direction, protocol, src_ip,
-         src_port, dst_ip, dst_port, verdict, score, score / 65536.0
-  FROM sent WHERE verdict = 'suspicious'
-  ON CONFLICT (flow_started_at, flow_uid) DO UPDATE SET   -- DPI was first
-    model_version_id = EXCLUDED.model_version_id, tier1_verdict = EXCLUDED.tier1_verdict,
-    tier1_score = EXCLUDED.tier1_score, tier1_confidence = EXCLUDED.tier1_confidence
-    WHERE e.tier1_verdict IS NULL AND e.sensor_id = EXCLUDED.sensor_id;
-$$;
+-- ingest_flows() is in training.sql.
 
 -- control-api calls this every hour.
 CREATE FUNCTION maintain_telemetry() RETURNS void
@@ -212,9 +150,9 @@ BEGIN
 END $$;
 CREATE INDEX suspicious_events_dpi_idx ON suspicious_events (sensor_id) WHERE dpi_status = 'pending';
 
-REVOKE ALL ON FUNCTION ingest_flows, maintain_telemetry, find_flow, record_dpi_finding, finish_dpi,
+REVOKE ALL ON FUNCTION maintain_telemetry, find_flow, record_dpi_finding, finish_dpi,
   report_dpi FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ingest_flows, maintain_telemetry TO ngfw_gateway;
+GRANT EXECUTE ON FUNCTION maintain_telemetry TO ngfw_gateway;
 GRANT EXECUTE ON FUNCTION record_dpi_finding, finish_dpi, report_dpi TO ngfw_dpi;
 GRANT SELECT (sensor_id, name) ON sensors TO ngfw_dpi;
 GRANT SELECT, INSERT, UPDATE (file, position) ON dpi_workers TO ngfw_dpi;

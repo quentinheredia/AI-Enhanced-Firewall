@@ -1,12 +1,15 @@
 //! Flow reports from sensors: checked here, stored by `ngfw.ingest_flows`.
 
 use base64::{prelude::BASE64_STANDARD, Engine};
-use fw_bundle::unhex;
+use fw_bundle::{hex, unhex};
+use fw_model::{abi::MISSING, N_FEATURES};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use uuid::Uuid;
 
 const MAX_FLOWS: usize = 500;
+/// Decisions per flow; see VECTORS in the sensor.
+const MAX_VECTORS: usize = 6;
 const TEN_YEARS_S: f64 = 315_360_000.0;
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
@@ -49,6 +52,12 @@ pub struct Flow {
     idle_s: f64,
     #[serde(skip_deserializing)]
     community_id: String,
+    /// What the model saw at each decision, feature schema 1. Older sensors do not send it.
+    #[serde(default, skip_serializing)]
+    features: Vec<[Option<i32>; N_FEATURES]>,
+    /// The same as stored: little-endian, in hexadecimal digits.
+    #[serde(skip_deserializing)]
+    vectors: Option<String>,
 }
 
 pub fn parse(body: &[u8]) -> Result<Vec<Flow>, String> {
@@ -67,9 +76,14 @@ pub fn parse(body: &[u8]) -> Result<Vec<Flow>, String> {
                 .into_iter()
                 .all(count)
             || !(age(f.age_s) && age(f.idle_s))
+            || f.features.len() > MAX_VECTORS
         {
             return Err(format!("flow {} has impossible values", f.uid));
         }
+        let bytes: Vec<u8> = (f.features.iter().flatten())
+            .flat_map(|v| v.unwrap_or(MISSING).to_le_bytes())
+            .collect();
+        f.vectors = (!bytes.is_empty()).then(|| hex(&bytes));
         f.community_id = community_id(f.protocol, (f.src_ip, f.src_port), (f.dst_ip, f.dst_port));
     }
     Ok(flows)
@@ -119,9 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn features_are_stored_with_gaps() {
+        assert!(flow("ended", true.into()).unwrap()[0].vectors.is_none());
+        let mut x = vec![Some(1); N_FEATURES];
+        x[1] = None;
+        let stored = flow("features", vec![x].into()).unwrap()[0].vectors.clone();
+        let stored = stored.unwrap();
+        assert_eq!((stored.len(), &stored[..24]), (256, "010000000000008001000000"));
+    }
+
+    #[test]
     fn refuses_impossible_values() {
         assert!(flow("verdict", serde_json::Value::Null).is_ok());
-        let cases: [(&str, serde_json::Value); 9] = [
+        let x = vec![Some(1); N_FEATURES];
+        let cases: [(&str, serde_json::Value); 12] = [
             ("verdict", "evil".into()),
             ("score", 65_537.into()),
             ("model", "ab".into()),
@@ -131,6 +156,9 @@ mod tests {
             ("age_s", (-1).into()),
             ("age_s", 1e12.into()),
             ("direction", "lateral".into()),
+            ("features", serde_json::json!([x[1..]])),
+            ("features", serde_json::json!([[x, [1]]])),
+            ("features", vec![x; 7].into()),
         ];
         for (field, value) in cases {
             assert!(flow(field, value.clone()).is_err(), "{field} {value}");

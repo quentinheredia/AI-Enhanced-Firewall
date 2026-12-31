@@ -27,7 +27,7 @@ const HOLD_S: u64 = 50;
 /// The same while flows are reported, which happens between two polls.
 const HOLD_REPORTING_S: u64 = 5;
 /// Batches of flows between two polls, so that bundles never wait long.
-const MAX_BATCHES: usize = 20;
+const MAX_BATCHES: usize = 30;
 /// Pause after a control plane said that it takes no flows.
 const REPORT_AGAIN: Duration = Duration::from_secs(600);
 const READ_TIMEOUT: Duration = Duration::from_secs(HOLD_S + 25);
